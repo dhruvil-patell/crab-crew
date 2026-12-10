@@ -1,0 +1,12 @@
+# Crab crew
+
+A Claude Code mod for the desktop app's Code tab.
+
+- **Meter strip** above the message box: the 5-hour limit and when it resets, the weekly limit and when it resets, how full the context window is, and a prompt cache countdown (60 or 5 minutes) that turns amber, then red, as it runs out.
+- **Crew** and **⇣ Compact** buttons at the right of the strip. Crew opens the pane, and a second press closes it; it reads "N running" (counting every chat) with a little working crab while agents run. ⇣ Compact compacts this chat, the same as typing `/compact`; if Claude is replying, it waits for the reply to end. Its colour follows how full the context is.
+- **Crab crew pane** that pops open the moment an agent starts. Every agent is a pixel crab wearing a hat for its job: a detective hat for search, a hard hat for planning, a reporter cap for web research, a wizard hat for review and a beanie for everything else. Working crabs hop and snap their claws; finished ones show a green tick, failed or stopped ones a cross.
+- **Every chat at once**: chats on this computer that have the mod loaded share their crews, so the pane lists the agents of all of them, grouped by chat. Finished agents move to a **History** list after a minute, newest first, showing the chat each one ran in and when. Each has a ✕ to delete it, and **Clear all** empties the list; deleted agents stay gone in every chat.
+
+`/crew` opens the pane again. Minimize the pane to keep a small glance card of working crabs.
+
+Limits and cache figures are the ones Claude Code reports; the 5-hour and weekly meters appear after the first reply on a subscription.

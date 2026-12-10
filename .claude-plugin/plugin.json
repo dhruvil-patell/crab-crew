@@ -1,0 +1,7 @@
+{
+  "name": "crab-crew",
+  "version": "0.1.0",
+  "description": "Pixel crab agent tracker across your chats, with a meter strip for the 5-hour, weekly, context and cache limits",
+  "types": "./types/index.d.ts",
+  "license": "MIT"
+}

@@ -1,0 +1,653 @@
+import { atom, read, update } from 'claude-code'
+import type { EngineInterface, Register, RenderChildren, SessionRateLimit, TurnUsage } from 'claude-code'
+
+import type { Agent, Crew, HistoryItem, Meters } from '../types'
+import { AMBER, CLAY, GREEN, MUTED, RED, bar, crab, sleepyCrab, tile } from './art'
+import type { Gauge } from './art'
+
+const PANE = 'crab-crew'
+const KEY = 'crew:'
+const FOLD_AFTER = 60_000
+const ALIVE_FOR = 90_000
+
+const NO_METERS: Meters = {
+  context: null,
+  fiveHour: null,
+  fiveHourResets: '',
+  week: null,
+  weekResets: '',
+  cacheExpiresAt: 0,
+  cacheTtl: '1h',
+}
+
+const agents = atom({ plugin: 'crab-crew', key: 'agents' } as const, [], { shape: 'agents-1' })
+const others = atom({ plugin: 'crab-crew', key: 'others' } as const, [], { shape: 'others-1' })
+const meters = atom({ plugin: 'crab-crew', key: 'meters' } as const, NO_METERS, { shape: 'meters-1' })
+const title = atom({ plugin: 'crab-crew', key: 'title' } as const, '')
+const clockNow = atom({ plugin: 'crab-crew', key: 'now' } as const, 0)
+const history = atom({ plugin: 'crab-crew', key: 'history' } as const, [], { shape: 'history-1' })
+const showAll = atom({ plugin: 'crab-crew', key: 'showAll' } as const, false)
+
+// The history of finished agents, shared by every chat on this computer.
+const HISTORY = 'history'
+// Agents deleted from view, so they stay gone in every chat.
+const HIDDEN = 'hidden'
+const KEEP = 60
+const SHORT_LIST = 8
+let hiddenIds = new Set<string>()
+
+// ---------- formatting ----------
+
+const ago = (ms: number) => {
+  const m = Math.floor(ms / 60_000)
+  if (m < 1) return 'just now'
+  if (m < 60) return `${m}m ago`
+  const hours = Math.floor(m / 60)
+  return hours < 24 ? `${hours}h ago` : `${Math.floor(hours / 24)}d ago`
+}
+
+const timer = (ms: number) => {
+  const s = Math.max(0, Math.floor(ms / 1000))
+  return s >= 3600
+    ? `${Math.floor(s / 3600)}:${String(Math.floor((s % 3600) / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`
+    : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
+}
+
+const until = (iso: string, now: number) => {
+  const left = Date.parse(iso) - now
+  if (!Number.isFinite(left) || left <= 0) return ''
+  const m = Math.round(left / 60_000)
+  if (m >= 1440) return `resets in ${Math.floor(m / 1440)}d ${Math.round((m % 1440) / 60)}h`
+  return m >= 60 ? `resets in ${Math.floor(m / 60)}h ${m % 60}m` : `resets in ${m}m`
+}
+
+const heat = (percent: number) => (percent >= 90 ? RED : percent >= 70 ? AMBER : CLAY)
+
+const shortModel = (m: string | undefined) => (m ?? '').replace(/^claude-/, '').replace(/-\d{8}$/, '')
+
+const inputOf = (u: TurnUsage) =>
+  u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens
+
+function gauges(m: Meters, now: number): Gauge[] {
+  const limit = (label: string, percent: number | null, resets: string): Gauge => ({
+    label,
+    value: percent === null ? '—' : `${Math.round(percent)}%`,
+    sub: percent === null ? 'after first reply' : until(resets, now) || 'used',
+    fill: (percent ?? 0) / 100,
+    color: heat(percent ?? 0),
+  })
+  const left = m.cacheExpiresAt - now
+  const ttlMs = m.cacheTtl === '1h' ? 3_600_000 : 300_000
+  const isWarm = m.cacheExpiresAt > 0 && left > 0
+
+  return [
+    limit('5-hour', m.fiveHour, m.fiveHourResets),
+    limit('Weekly', m.week, m.weekResets),
+    { ...limit('Context', m.context, ''), sub: 'of the window' },
+    {
+      label: 'Cache',
+      value: isWarm ? timer(left) : 'cold',
+      sub: isWarm ? `${m.cacheTtl === '1h' ? '60' : '5'} min cache` : 're-reads on reply',
+      fill: isWarm ? Math.min(1, left / ttlMs) : 0,
+      color: !isWarm ? MUTED : left < ttlMs / 12 ? RED : left < ttlMs / 4 ? AMBER : GREEN,
+    },
+  ]
+}
+
+// ---------- engine work ----------
+
+async function refreshMeters($: EngineInterface) {
+  const usage = await $.session.usage()
+  const find = (kind: string): SessionRateLimit | undefined => usage.rateLimits.find(r => r.kind === kind)
+  const five = find('five_hour')
+  const week = find('seven_day')
+  await update($, meters, m => ({
+    context: usage.context.percent ?? null,
+    fiveHour: five?.percentUsed ?? m.fiveHour,
+    fiveHourResets: five?.resetsAt ?? m.fiveHourResets,
+    week: week?.percentUsed ?? m.week,
+    weekResets: week?.resetsAt ?? m.weekResets,
+    cacheExpiresAt: usage.promptCache?.expiresAt ?? 0,
+    cacheTtl: usage.promptCache?.ttl ?? m.cacheTtl,
+  }))
+}
+
+// This session's crew, written where every other chat on this computer can read it.
+async function publish($: EngineInterface) {
+  const sid = await $.session.id()
+  const crew: Crew = {
+    sid,
+    title: (await read($, title)) || 'New chat',
+    updatedAt: await $.clock.now(),
+    agents: (await read($, agents)).slice(-12),
+  }
+  await $.store.set(KEY + sid, crew)
+}
+
+// Agents seen running in other chats, so a new one pops the pane once.
+const seen = new Set<string>()
+let isPrimed = false
+
+async function gather($: EngineInterface) {
+  const sid = await $.session.id()
+  const now = await $.clock.now()
+  const list: Crew[] = []
+  for (const key of await $.store.keys()) {
+    if (!key.startsWith(KEY) || key === KEY + sid) continue
+    const crew = (await $.store.get(key)) as Crew | undefined
+    if (!crew || typeof crew.updatedAt !== 'number') continue
+    if (now - crew.updatedAt > 86_400_000) {
+      await $.store.delete(key)
+      continue
+    }
+    if (now - crew.updatedAt <= ALIVE_FOR) list.push(crew)
+  }
+  list.sort((a, b) => b.updatedAt - a.updatedAt)
+
+  let hasNew = false
+  for (const crew of list) {
+    for (const a of crew.agents) {
+      if (a.status !== 'running' || seen.has(a.id)) continue
+      seen.add(a.id)
+      hasNew = true
+    }
+  }
+  await update($, others, () => list)
+  await loadHistory($)
+  if (hasNew && isPrimed) quietly(openPane($))
+  isPrimed = true
+}
+
+// ---------- history ----------
+
+// Read, change and write a store key other chats also write, retrying if one of them got in first.
+async function change<T>($: EngineInterface, key: string, fallback: T, fn: (v: T) => T): Promise<T> {
+  for (let i = 0; i < 5; i++) {
+    const held = (await $.store.get(key, { isVersioned: true })) as { value: unknown; version: number }
+    const value = fn((held.value as T | undefined) ?? fallback)
+    const { isSet } = await $.store.set(key, value as never, { ifVersion: held.version })
+    if (isSet) return value
+  }
+  throw new Error('store busy')
+}
+
+async function loadHistory($: EngineInterface) {
+  const items = ((await $.store.get(HISTORY)) as HistoryItem[] | undefined) ?? []
+  hiddenIds = new Set(((await $.store.get(HIDDEN)) as string[] | undefined) ?? [])
+  const visible = items.filter(x => !hiddenIds.has(x.id))
+  const current = await read($, history)
+  if (JSON.stringify(current) !== JSON.stringify(visible)) await update($, history, () => visible)
+}
+
+async function remember($: EngineInterface, a: Agent) {
+  const item: HistoryItem = { ...a, chat: (await read($, title)) || 'New chat' }
+  const items = await change<HistoryItem[]>($, HISTORY, [], list => [...list.filter(x => x.id !== a.id), item].slice(-KEEP))
+  await update($, history, () => items.filter(x => !hiddenIds.has(x.id)))
+}
+
+async function hide($: EngineInterface, ids: string[]) {
+  for (const id of ids) hiddenIds.add(id)
+  // Gone from view at once; the shared store catches up just after.
+  await update($, history, list => list.filter(x => !hiddenIds.has(x.id)))
+  await update($, clockNow, n => n + 1)
+  const gone = new Set(ids)
+  await change<HistoryItem[]>($, HISTORY, [], list => list.filter(x => !gone.has(x.id)))
+  await change<string[]>($, HIDDEN, [], list => [...new Set([...list, ...ids])].slice(-300))
+}
+
+// Deletes one finished agent from the pane and the history.
+const forget = ($: EngineInterface, id: string) => quietly(hide($, [id]))
+
+// Deletes every finished agent: the history and the finished cards above it.
+async function clearAll($: EngineInterface) {
+  const finished = [
+    ...(await read($, agents)),
+    ...(await read($, others)).flatMap(c => c.agents),
+  ].filter(a => a.status !== 'running')
+  const ids = [...(await read($, history)).map(x => x.id), ...finished.map(a => a.id)]
+  await update($, showAll, () => false)
+  quietly(hide($, ids))
+}
+
+const setAgent = ($: EngineInterface, id: string, change: (a: Agent) => Agent) =>
+  update($, agents, list => list.map(a => (a.id === id ? change(a) : a)))
+
+// Same as typing /compact: queued until Claude finishes the current reply.
+async function compactChat($: EngineInterface) {
+  void $.ui.toast('Compacting this chat. If Claude is replying, it waits until the reply ends.')
+  try {
+    await $.command.run({ command: 'compact' })
+  } catch {
+    await $.ui.toast("Couldn't compact right now. Try /compact.")
+  }
+  quietly(refreshMeters($))
+}
+
+const openPane = ($: EngineInterface) => $.ui.open({ id: PANE, title: 'Crab crew' })
+
+// The Crew button: opens the pane, or closes it if it's already open.
+async function togglePane($: EngineInterface) {
+  try {
+    const isOpen = (await $.ui.panes()).some(p => p.id === PANE)
+    await (isOpen ? $.ui.close({ id: PANE }) : openPane($))
+  } catch {
+    // Nothing to do: the next press tries again.
+  }
+}
+
+// Background writes never take the session down: a busy store just skips this round.
+const quietly = (work: Promise<unknown>) => void work.catch(() => {})
+
+// One ticking timer per chat, stopped on /clear, resume and exit.
+const ticks = new Map<string, { cancel: () => void }>()
+
+// ---------- hooks ----------
+
+export const register: Register = on => {
+  on('session.start', async ($, e, next) => {
+    const ran = await next(e)
+    await $.command.register({ name: 'crew', description: 'Open the crab crew agent tracker' })
+
+    // A resumed chat keeps the title it had.
+    const sid = await $.session.id()
+    const saved = (await $.store.get(KEY + sid)) as Crew | undefined
+    const folder = e.cwd.split(/[\\/]/).filter(Boolean).pop() ?? 'Chat'
+    if (!(await read($, title))) await update($, title, () => saved?.title || folder)
+
+    // The timer goes first, so a slow store below can't leave the meters frozen.
+    ticks.get(sid)?.cancel()
+    let beat = 0
+    ticks.set(
+      sid,
+      $.clock.every(1000, async () => {
+        beat++
+        try {
+          const now = await $.clock.now()
+          const mine = await read($, agents)
+          const theirs = await read($, others)
+          const isBusy =
+            mine.some(a => a.status === 'running' || (a.endedAt && now - a.endedAt < FOLD_AFTER + 2000)) ||
+            theirs.some(c => c.agents.some(a => a.status === 'running'))
+          const isCounting = (await read($, meters)).cacheExpiresAt > now - 2000
+          // Every second while something moves; every 15s otherwise, so reset times still count down.
+          if (isBusy || isCounting || beat % 15 === 0) await update($, clockNow, () => now)
+          if (beat % 2 === 0) await gather($)
+          if (beat % 15 === 0) await publish($)
+        } catch {
+          // Try again next second.
+        }
+      }),
+    )
+
+    try {
+      await loadHistory($)
+      await refreshMeters($)
+      await publish($)
+      await gather($)
+    } catch {
+      // The timer above catches up.
+    }
+
+    return ran
+  })
+
+  on('session.end', async ($, e, next) => {
+    const sid = await $.session.id()
+    ticks.get(sid)?.cancel()
+    ticks.delete(sid)
+    await $.store.delete(KEY + sid)
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  on('prompt.submit', async ($, e, next) => {
+    // The first thing asked names the chat in other chats' panes.
+    const first = e.text.split('\n').find(l => l.trim())?.trim() ?? ''
+    const current = await read($, title)
+    if (first && !first.startsWith('/') && (!current || !(await read($, agents)).length)) {
+      const sid = await $.session.id()
+      const saved = (await $.store.get(KEY + sid)) as Crew | undefined
+      if (!saved?.title || saved.title === current) {
+        await update($, title, () => (first.length > 42 ? `${first.slice(0, 40)}…` : first))
+        await publish($)
+      }
+    }
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  on('command.run', { command: 'crew' }, async $ => {
+    await refreshMeters($)
+    await gather($)
+    await openPane($)
+    return { text: 'Crab crew opened.' }
+  })
+
+  on('session.measure', async ($, e, next) => {
+    await refreshMeters($)
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  on('agent.spawn', async ($, e, next) => {
+    // The card goes up before the agent starts, so the pane pops the moment it is called.
+    // Unique even when a workflow starts several agents from one tool call.
+    const pending = `pending-${e.tool_use_id ?? ''}-${await $.clock.now()}-${Math.random().toString(36).slice(2, 8)}`
+    const row: Agent = {
+      id: pending,
+      title: e.description || e.subagentType,
+      type: e.subagentType,
+      model: shortModel(e.model ?? e.parentModel),
+      status: 'running',
+      tools: 0,
+      lastTool: '',
+      contextTokens: 0,
+      startedAt: await $.clock.now(),
+      endedAt: 0,
+    }
+    await update($, agents, list => [...list, row].slice(-30))
+    quietly(openPane($))
+    quietly(publish($))
+
+    const started = await next(e)
+    try {
+      if (started.deny !== undefined || !started.agentId) {
+        await update($, agents, list => list.filter(a => a.id !== pending))
+      } else {
+        const id = started.agentId
+        seen.add(id)
+        await update($, agents, list =>
+          list
+            .filter(a => a.id !== id)
+            .map(a => (a.id === pending ? { ...a, id, model: shortModel(started.model || a.model) } : a)),
+        )
+      }
+    } catch {
+      // Never leave a card stuck on "working".
+      quietly(update($, agents, list => list.filter(a => a.id !== pending)))
+    }
+    quietly(publish($))
+    return started
+  }).catch(($, e, next) => next(e))
+
+  on('turn.step', async function* ($, e, next) {
+    const result = yield* next(e)
+    const usage = result.usage
+    if (usage && e.agentId) {
+      await setAgent($, e.agentId, a => ({
+        ...a,
+        // A teammate woken by a message is working again.
+        status: 'running',
+        endedAt: 0,
+        model: shortModel(usage.model || a.model),
+        contextTokens: inputOf(usage),
+      }))
+    }
+    return result
+  })
+
+  on('tool.call', async ($, e, next) => {
+    if (e.agentId) await setAgent($, e.agentId, a => ({ ...a, status: 'running', endedAt: 0, tools: a.tools + 1, lastTool: e.tool }))
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  on('turn.complete', async ($, e, next) => {
+    if (e.agentId) {
+      const now = await $.clock.now()
+      await setAgent($, e.agentId, a => ({
+        ...a,
+        status: e.isAborted ? 'stopped' : e.reason === 'error' ? 'failed' : 'done',
+        endedAt: now,
+      }))
+      quietly(publish($))
+      const finished = (await read($, agents)).find(a => a.id === e.agentId)
+      if (finished) quietly(remember($, finished))
+    }
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  // ---------- the meter strip above the message box ----------
+
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    const below = await next(e)
+    if (e.props.hasSurvey) return below
+
+    const now = (await read($, clockNow)) || (await $.clock.now())
+    const list = gauges(await read($, meters), now)
+    const running =
+      (await read($, agents)).filter(a => a.status === 'running').length +
+      (await read($, others)).reduce((n, c) => n + c.agents.filter(a => a.status === 'running').length, 0)
+    const table = $.ui.resolve(e)
+    const { Box, Text, Button } = table
+    const Svg = e.surface !== 'terminal' && 'Svg' in table ? table.Svg : undefined
+    const contextColor = heat((await read($, meters)).context ?? 0)
+    const mini = crab('general', running ? 'running' : 'done', 1.5)
+
+    return (
+      <Box flexDirection="column">
+        <Box flexDirection="row" flexWrap="wrap" alignItems="center" justifyContent="space-between" columnGap={2} rowGap={1} paddingX={1}>
+          {/* Each meter is its own full-size tile. As the window narrows the tiles move onto
+              new rows (4, then 2+2, then one per row) instead of shrinking, so text stays crisp. */}
+          <Box flexDirection="row" flexWrap="wrap" columnGap={1} rowGap={1} flexShrink={1} minWidth={0}>
+            {Svg ? (
+              list.map(g => {
+                const t = tile(g)
+                return <Svg key={g.label} source={t.source} alt={t.alt} width={t.width} height={t.height} />
+              })
+            ) : (
+              <Text wrap="truncate">
+                {list.map(g => (
+                  <Text key={g.label}>
+                    <Text dimColor>{`${g.label} `}</Text>
+                    <Text color={g.color}>{g === list[list.length - 1] ? g.value : `${g.value}  `}</Text>
+                  </Text>
+                ))}
+              </Text>
+            )}
+          </Box>
+          <Box flexDirection="row" alignItems="center" gap={1} flexShrink={0}>
+            {Svg && running > 0 && (
+              <Svg source={mini.source} alt="" width={mini.width} height={mini.height} isInteractive />
+            )}
+            <Button key="crew-open" plain onPress={() => togglePane($)}>
+              <Text color={running ? CLAY : MUTED}>{running ? `${running} running` : 'Crew'}</Text>
+            </Button>
+            <Button key="compact-chat" plain onPress={() => compactChat($)}>
+              <Text color={contextColor}>⇣ Compact</Text>
+            </Button>
+          </Box>
+        </Box>
+        {below}
+      </Box>
+    )
+  })
+
+  // ---------- the agent pane ----------
+
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const now = (await read($, clockNow)) || (await $.clock.now())
+    const window = (await $.session.usage()).context.window || 200_000
+    const table = $.ui.resolve(e)
+    const { Box, Text } = table
+    const Svg = e.surface !== 'terminal' && 'Svg' in table ? table.Svg : undefined
+    const crews: Crew[] = [
+      { sid: 'self', title: (await read($, title)) || 'This chat', updatedAt: now, agents: await read($, agents) },
+      ...(await read($, others)),
+    ]
+    const allRunning = crews.flatMap(c => c.agents.filter(a => a.status === 'running'))
+    // A narrow pane stacks each card's status under its title and uses a smaller crab,
+    // so names keep their room instead of being squeezed to a few letters.
+    const isNarrow = e.props.bodyColumns < 44
+    const statusRow = (left: RenderChildren, right: RenderChildren) =>
+      isNarrow ? (
+        <Box flexDirection="column" minWidth={0}>
+          {left}
+          {right}
+        </Box>
+      ) : (
+        <Box flexDirection="row" justifyContent="space-between" gap={1}>
+          <Box flexGrow={1} flexShrink={1} minWidth={0}>
+            {left}
+          </Box>
+          <Box flexShrink={0}>{right}</Box>
+        </Box>
+      )
+
+    const items = await read($, history)
+    const isShowingAll = await read($, showAll)
+    const { Button } = table
+
+    const card = (a: Agent) => {
+      const isRunning = a.status === 'running'
+      const color = isRunning ? CLAY : a.status === 'done' ? GREEN : a.status === 'failed' ? RED : MUTED
+      const sprite = isNarrow ? crab(a.type, a.status, 2) : crab(a.type, a.status)
+      const ctx = Math.min(1, a.contextTokens / window)
+      const ctxBar = bar(ctx, heat(ctx * 100), isNarrow ? 80 : 120)
+      const word = isRunning ? 'working' : a.status
+
+      return (
+        <Box key={a.id} flexDirection="row" gap={1} borderStyle="round" borderColor={isRunning ? CLAY : MUTED} paddingX={1}>
+          {Svg ? (
+            <Svg source={sprite.source} alt={sprite.alt} width={sprite.width} height={sprite.height} isInteractive={isRunning} />
+          ) : (
+            <Text color={color}>{isRunning ? '◉' : a.status === 'done' ? '✓' : '✕'}</Text>
+          )}
+          <Box flexDirection="column" flexGrow={1} flexShrink={1} minWidth={0}>
+            {statusRow(
+              <Text bold wrap="truncate">
+                {a.title}
+              </Text>,
+              <Box flexDirection="row" gap={1}>
+                <Text color={color}>{`${word} ${timer((a.endedAt || now) - a.startedAt)}`}</Text>
+                {!isRunning && (
+                  <Button key={`forget-${a.id}`} plain onPress={() => forget($, a.id)}>
+                    <Text dimColor>✕</Text>
+                  </Button>
+                )}
+              </Box>,
+            )}
+            <Text dimColor wrap="truncate">
+              {[a.type, a.model].filter(Boolean).join(' · ')}
+            </Text>
+            <Text wrap="truncate">
+              <Text>{`${a.tools} tool${a.tools === 1 ? '' : 's'}`}</Text>
+              {a.lastTool ? <Text dimColor>{` · ${a.lastTool.replace(/^mcp__[^_]+__/, '')}`}</Text> : null}
+              <Text dimColor>{` · context ${Math.round(ctx * 100)}%`}</Text>
+            </Text>
+            {Svg && a.contextTokens > 0 && <Svg source={ctxBar.source} alt="" width={ctxBar.width} height={ctxBar.height} />}
+          </Box>
+        </Box>
+      )
+    }
+
+    const group = (c: Crew, isSelf: boolean) => {
+      const running = c.agents.filter(a => a.status === 'running')
+      const fresh = c.agents
+        .filter(a => a.status !== 'running' && now - a.endedAt < FOLD_AFTER && !hiddenIds.has(a.id))
+        .reverse()
+      const isIdle = running.length === 0 && fresh.length === 0
+
+      return (
+        <Box key={c.sid} flexDirection="column" gap={isIdle ? 0 : 1}>
+          {statusRow(
+            <Text bold={!isIdle} dimColor={isIdle} wrap="truncate">
+              {`${c.title}${isSelf ? '  · this chat' : ''}`}
+            </Text>,
+            <Text color={running.length ? CLAY : MUTED}>
+              {running.length ? `${running.length} working` : isIdle ? 'idle' : 'resting'}
+            </Text>,
+          )}
+          {running.map(card)}
+          {fresh.map(card)}
+        </Box>
+      )
+    }
+
+    // Minimized to a widget: a glance, not the full list.
+    if (e.props.placement === 'widget') {
+      const shown = allRunning.slice(0, 2)
+      return (
+        <Box flexDirection="row" alignItems="center" gap={1}>
+          {Svg && shown.map(a => {
+            const s = crab(a.type, 'running', 2)
+            return <Svg key={a.id} source={s.source} alt={s.alt} width={s.width} height={s.height} isInteractive />
+          })}
+          <Text color={allRunning.length ? CLAY : MUTED} wrap="truncate">
+            {allRunning.length ? `${allRunning.length} working` : 'Crew resting'}
+          </Text>
+        </Box>
+      )
+    }
+
+    const sleepy = sleepyCrab()
+    const chats = crews.filter(c => c.agents.some(a => a.status === 'running')).length
+
+    // Finished agents, newest first, leaving out the ones still shown as cards above.
+    const onCards = new Set(
+      crews.flatMap(c => c.agents.filter(a => a.status === 'running' || now - a.endedAt < FOLD_AFTER).map(a => a.id)),
+    )
+    const past = items.filter(x => !onCards.has(x.id)).reverse()
+    const shownPast = isShowingAll ? past : past.slice(0, SHORT_LIST)
+
+    const historyRow = (item: HistoryItem) => {
+      const color = item.status === 'done' ? GREEN : item.status === 'failed' ? RED : MUTED
+      const s = crab(item.type, item.status, 1.5)
+      return (
+        <Box key={item.id} flexDirection="row" alignItems="center" gap={1}>
+          {Svg ? (
+            <Svg source={s.source} alt={s.alt} width={s.width} height={s.height} />
+          ) : (
+            <Text color={color}>{item.status === 'done' ? '✓' : '✕'}</Text>
+          )}
+          <Box flexDirection="column" flexGrow={1} flexShrink={1} minWidth={0}>
+            <Text wrap="truncate">{item.title}</Text>
+            <Text dimColor wrap="truncate">
+              {[item.type, timer(item.endedAt - item.startedAt), item.chat, ago(now - item.endedAt)].filter(Boolean).join(' · ')}
+            </Text>
+          </Box>
+          <Box flexShrink={0}>
+            <Button key={`forget-${item.id}`} plain onPress={() => forget($, item.id)}>
+              <Text dimColor>✕</Text>
+            </Button>
+          </Box>
+        </Box>
+      )
+    }
+
+    const historySection = past.length > 0 && (
+      <Box key="history" flexDirection="column" gap={1}>
+        <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
+          <Box flexGrow={1} flexShrink={1} minWidth={0}>
+            <Text bold wrap="truncate">{`History · ${past.length}`}</Text>
+          </Box>
+          <Box flexDirection="row" gap={1} flexShrink={0}>
+            {past.length > SHORT_LIST && (
+              <Button key="history-more" plain onPress={() => quietly(update($, showAll, v => !v))}>
+                <Text color={CLAY}>{isShowingAll ? 'Show less' : 'Show all'}</Text>
+              </Button>
+            )}
+            <Button key="history-clear" plain onPress={() => clearAll($)}>
+              <Text dimColor>Clear all</Text>
+            </Button>
+          </Box>
+        </Box>
+        {shownPast.map(historyRow)}
+      </Box>
+    )
+
+    return (
+      <Box flexDirection="column" gap={1}>
+        <Text color={allRunning.length ? CLAY : MUTED}>
+          {allRunning.length
+            ? `${allRunning.length} agent${allRunning.length === 1 ? '' : 's'} working in ${chats} chat${chats === 1 ? '' : 's'}`
+            : 'All quiet'}
+        </Text>
+        {crews.every(c => c.agents.length === 0) && past.length === 0 && (
+          <Box flexDirection="column" alignItems="center" gap={1}>
+            {Svg && <Svg source={sleepy.source} alt={sleepy.alt} width={sleepy.width} height={sleepy.height} isInteractive />}
+            <Text dimColor>No agents yet. A crab shows up the moment one starts.</Text>
+          </Box>
+        )}
+        {crews.map((c, i) => group(c, i === 0))}
+        {historySection}
+      </Box>
+    )
+  })
+}
