@@ -10,3 +10,13 @@ A Claude Code mod for the desktop app's Code tab.
 `/crew` opens the pane again. Minimize the pane to keep a small glance card of working crabs.
 
 Limits and cache figures are the ones Claude Code reports; the 5-hour and weekly meters appear after the first reply on a subscription.
+
+## Install
+
+In a Claude Code terminal session, type:
+
+```
+/plugin install crab-crew --marketplace dhruvil-patell/crab-crew
+```
+
+Answer `y` to add the marketplace, then pick a scope ("user" loads it in every chat).
