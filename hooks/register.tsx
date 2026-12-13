@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren, SessionRateLimit, TurnUsage } from 'claude-code'
 
-import type { Agent, Crew, HistoryItem, Meters } from '../types'
+import type { Agent, Crew, HistoryItem, Meters, SharedLimits } from '../types'
 import { AMBER, CLAY, GREEN, MUTED, RED, bar, crab, sleepyCrab, tile } from './art'
 import type { Gauge } from './art'
 
@@ -27,6 +27,12 @@ const title = atom({ plugin: 'crab-crew', key: 'title' } as const, '')
 const clockNow = atom({ plugin: 'crab-crew', key: 'now' } as const, 0)
 const history = atom({ plugin: 'crab-crew', key: 'history' } as const, [], { shape: 'history-1' })
 const showAll = atom({ plugin: 'crab-crew', key: 'showAll' } as const, false)
+const muted = atom({ plugin: 'crab-crew', key: 'muted' } as const, false)
+
+// The finish chime, a mute switch every chat shares, and the usage every chat shares.
+const CHIME = { asset: 'sounds/done.wav' } as const
+const MUTED_KEY = 'pref:muted'
+const LIMITS_KEY = 'usage:last'
 
 // The history of finished agents, shared by every chat on this computer.
 const HISTORY = 'history'
@@ -69,13 +75,18 @@ const inputOf = (u: TurnUsage) =>
   u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens
 
 function gauges(m: Meters, now: number): Gauge[] {
-  const limit = (label: string, percent: number | null, resets: string): Gauge => ({
-    label,
-    value: percent === null ? '—' : `${Math.round(percent)}%`,
-    sub: percent === null ? 'after first reply' : until(resets, now) || 'used',
-    fill: (percent ?? 0) / 100,
-    color: heat(percent ?? 0),
-  })
+  const limit = (label: string, percent: number | null, resets: string): Gauge => {
+    // A window whose reset time has passed starts again from nothing.
+    const hasReset = percent !== null && resets !== '' && Date.parse(resets) <= now
+    const shown = hasReset ? 0 : percent
+    return {
+      label,
+      value: shown === null ? '—' : `${Math.round(shown)}%`,
+      sub: shown === null ? 'after first reply' : hasReset ? 'just reset' : until(resets, now) || 'used',
+      fill: (shown ?? 0) / 100,
+      color: heat(shown ?? 0),
+    }
+  }
   const left = m.cacheExpiresAt - now
   const ttlMs = m.cacheTtl === '1h' ? 3_600_000 : 300_000
   const isWarm = m.cacheExpiresAt > 0 && left > 0
@@ -83,7 +94,7 @@ function gauges(m: Meters, now: number): Gauge[] {
   return [
     limit('5-hour', m.fiveHour, m.fiveHourResets),
     limit('Weekly', m.week, m.weekResets),
-    { ...limit('Context', m.context, ''), sub: 'of the window' },
+    { ...limit('Context', m.context, ''), sub: m.context === null ? 'after next reply' : 'of the window' },
     {
       label: 'Cache',
       value: isWarm ? timer(left) : 'cold',
@@ -98,18 +109,96 @@ function gauges(m: Meters, now: number): Gauge[] {
 
 async function refreshMeters($: EngineInterface) {
   const usage = await $.session.usage()
-  const find = (kind: string): SessionRateLimit | undefined => usage.rateLimits.find(r => r.kind === kind)
-  const five = find('five_hour')
-  const week = find('seven_day')
   await update($, meters, m => ({
+    ...m,
     context: usage.context.percent ?? null,
+    cacheExpiresAt: usage.promptCache?.expiresAt ?? 0,
+    cacheTtl: usage.promptCache?.ttl ?? m.cacheTtl,
+  }))
+  // The 5-hour and weekly figures come from the newest reading any chat shared.
+  // Only if no chat has shared one yet does this chat's own (maybe older) reading stand in.
+  if (!(await useSharedLimits($))) await applyLimits($, usage.rateLimits)
+}
+
+const limitsOf = (list: readonly SessionRateLimit[]) => {
+  const five = list.find(r => r.kind === 'five_hour')
+  const week = list.find(r => r.kind === 'seven_day')
+  return { five, week }
+}
+
+async function applyLimits($: EngineInterface, list: readonly SessionRateLimit[]) {
+  const { five, week } = limitsOf(list)
+  if (!five && !week) return
+  await update($, meters, m => ({
+    ...m,
     fiveHour: five?.percentUsed ?? m.fiveHour,
     fiveHourResets: five?.resetsAt ?? m.fiveHourResets,
     week: week?.percentUsed ?? m.week,
     weekResets: week?.resetsAt ?? m.weekResets,
-    cacheExpiresAt: usage.promptCache?.expiresAt ?? 0,
-    cacheTtl: usage.promptCache?.ttl ?? m.cacheTtl,
   }))
+}
+
+// A reply just brought fresh limits: show them here and hand them to every other chat.
+// Only this path writes the shared reading, so an idle chat can never overwrite newer numbers.
+async function publishLimits($: EngineInterface, list: readonly SessionRateLimit[]) {
+  const { five, week } = limitsOf(list)
+  if (!five && !week) return
+  await applyLimits($, list)
+  const m = await read($, meters)
+  const mine: SharedLimits = {
+    fiveHour: m.fiveHour,
+    fiveHourResets: m.fiveHourResets,
+    week: m.week,
+    weekResets: m.weekResets,
+    at: await $.clock.now(),
+  }
+  await $.store.set(LIMITS_KEY, mine)
+  appliedAt.set(await $.session.id(), mine.at)
+}
+
+// When each chat last took the shared reading.
+const appliedAt = new Map<string, number>()
+
+// Take the shared reading if it's newer than what this chat shows. Answers whether one exists.
+async function useSharedLimits($: EngineInterface): Promise<boolean> {
+  const held = (await $.store.get(LIMITS_KEY)) as SharedLimits | undefined
+  if (!held || typeof held.at !== 'number') return false
+  const sid = await $.session.id()
+  if (held.at <= (appliedAt.get(sid) ?? 0)) return true
+  appliedAt.set(sid, held.at)
+  await update($, meters, m => ({
+    ...m,
+    fiveHour: held.fiveHour ?? m.fiveHour,
+    fiveHourResets: held.fiveHourResets || m.fiveHourResets,
+    week: held.week ?? m.week,
+    weekResets: held.weekResets || m.weekResets,
+  }))
+  return true
+}
+
+// ---------- sound ----------
+
+async function loadMuted($: EngineInterface) {
+  const isMuted = (await $.store.get(MUTED_KEY)) === true
+  if ((await read($, muted)) !== isMuted) await update($, muted, () => isMuted)
+}
+
+async function chime($: EngineInterface) {
+  if (await read($, muted)) return
+  await $.audio.play(CHIME, { gain: 0.8 })
+}
+
+// The bell button: mutes or unmutes the finish chime in every chat. Unmuting plays it once, so you hear it works.
+async function toggleSound($: EngineInterface) {
+  const isMuted = !(await read($, muted))
+  await update($, muted, () => isMuted)
+  quietly($.store.set(MUTED_KEY, isMuted))
+  if (isMuted) return
+  try {
+    await chime($)
+  } catch (err) {
+    await $.ui.toast(`Couldn't play the chime: ${err instanceof Error ? err.message : String(err)}`)
+  }
 }
 
 // This session's crew, written where every other chat on this computer can read it.
@@ -154,6 +243,8 @@ async function gather($: EngineInterface) {
   }
   await update($, others, () => list)
   await loadHistory($)
+  await loadMuted($)
+  await useSharedLimits($)
   if (hasNew && isPrimed) quietly(openPane($))
   isPrimed = true
 }
@@ -280,6 +371,7 @@ export const register: Register = on => {
     )
 
     try {
+      await loadMuted($)
       await loadHistory($)
       await refreshMeters($)
       await publish($)
@@ -322,6 +414,7 @@ export const register: Register = on => {
   })
 
   on('session.measure', async ($, e, next) => {
+    if (e.changed.includes('rateLimits')) await publishLimits($, e.rateLimits)
     await refreshMeters($)
     return next(e)
   }).catch(($, e, next) => next(e))
@@ -399,6 +492,9 @@ export const register: Register = on => {
       quietly(publish($))
       const finished = (await read($, agents)).find(a => a.id === e.agentId)
       if (finished) quietly(remember($, finished))
+    } else if (!e.isAborted) {
+      // The chat itself finished: a soft two-note chime (agents finishing stay quiet).
+      quietly(chime($))
     }
     return next(e)
   }).catch(($, e, next) => next(e))
@@ -418,6 +514,7 @@ export const register: Register = on => {
     const { Box, Text, Button } = table
     const Svg = e.surface !== 'terminal' && 'Svg' in table ? table.Svg : undefined
     const contextColor = heat((await read($, meters)).context ?? 0)
+    const isMuted = await read($, muted)
     const mini = crab('general', running ? 'running' : 'done', 1.5)
 
     return (
@@ -451,6 +548,9 @@ export const register: Register = on => {
             </Button>
             <Button key="compact-chat" plain onPress={() => compactChat($)}>
               <Text color={contextColor}>⇣ Compact</Text>
+            </Button>
+            <Button key="sound-toggle" plain onPress={() => toggleSound($)}>
+              <Text color={isMuted ? MUTED : CLAY}>{isMuted ? '🔕 Muted' : '🔔 Sound'}</Text>
             </Button>
           </Box>
         </Box>

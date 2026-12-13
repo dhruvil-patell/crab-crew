@@ -20,6 +20,15 @@ export type Crew = {
   agents: Agent[]
 }
 
+/** The 5-hour and weekly limits last seen by any chat: they are account-wide. */
+export type SharedLimits = {
+  fiveHour: number | null
+  fiveHourResets: string
+  week: number | null
+  weekResets: string
+  at: number
+}
+
 /** A finished agent kept in the shared history, with the chat it ran in. */
 export type HistoryItem = Agent & { chat: string }
 
@@ -43,6 +52,7 @@ declare module 'claude-code' {
       title: string
       now: number
       showAll: boolean
+      muted: boolean
     }
   }
 }

@@ -17,9 +17,10 @@ const PANE = {
   },
 } as const
 
-function engine(on: On, opened: string[]) {
+function engine(on: On, opened: string[], seed: Record<string, unknown> = {}, hasLimits = true) {
   const clock = mock.clock(on, { now: NOW })
   mock.store(on, {
+    ...seed,
     'crew:other': {
       sid: 'other',
       title: 'Lab report',
@@ -37,10 +38,12 @@ function engine(on: On, opened: string[]) {
     value: {
       startedAt: NOW,
       context: { window: 200_000, percent: 42 },
-      rateLimits: [
-        { kind: 'five_hour', percentUsed: 37, resetsAt: new Date(NOW + 2 * 3_600_000 + 15 * 60_000).toISOString() },
-        { kind: 'seven_day', percentUsed: 12, resetsAt: new Date(NOW + 3 * 86_400_000).toISOString() },
-      ],
+      rateLimits: hasLimits
+        ? [
+            { kind: 'five_hour', percentUsed: 37, resetsAt: new Date(NOW + 2 * 3_600_000 + 15 * 60_000).toISOString() },
+            { kind: 'seven_day', percentUsed: 12, resetsAt: new Date(NOW + 3 * 86_400_000).toISOString() },
+          ]
+        : [],
       promptCache: { ttl: '1h', expiresAt: NOW + 45 * 60_000 },
     },
   }) as never)
@@ -177,4 +180,89 @@ test('pressing Crew again closes the pane', async ($, on) => {
   await band.press({ key: 'crew-open' })
   expect(closed).toContain('crab-crew')
   await band.unmount()
+})
+
+
+test('the chat finishing plays the chime; an agent finishing does not; mute silences it', async ($, on) => {
+  engine(on, [])
+  const played: string[] = []
+  on('audio.play', (_, e) => (played.push((e.clip as { asset: string }).asset), { value: undefined }) as never)
+  on('turn.complete', () => ({ text: '' }) as never)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  await $.turn.complete({ agentId: 'a9', answer: 'ok', durationMs: 1, isAborted: false } as never)
+  expect(played).toHaveLength(0)
+  await $.turn.complete({ answer: 'done', durationMs: 1, isAborted: false } as never)
+  expect(played).toEqual(['sounds/done.wav'])
+  await $.turn.complete({ answer: 'stopped', durationMs: 1, isAborted: true } as never)
+  expect(played).toHaveLength(1)
+
+  const band = await $.ui.mount({ plugin: 'crab-crew', component: 'AbovePrompt', surface: 'desktop', props: {} } as never)
+  expect((await band.find({ type: 'Text', text: /Sound/ }))?.text).toBe('🔔 Sound')
+  await band.press({ key: 'sound-toggle' })
+  expect((await band.find({ type: 'Text', text: /Muted/ }))?.text).toBe('🔕 Muted')
+  await $.turn.complete({ answer: 'done', durationMs: 1, isAborted: false } as never)
+  expect(played).toHaveLength(1)
+
+  await band.press({ key: 'sound-toggle' }) // unmuting plays it once, to show it works
+  expect(played).toHaveLength(2)
+  await band.unmount()
+})
+
+test('a chat that has not replied yet shows the usage another chat saw', async ($, on) => {
+  engine(on, [], {
+    'usage:last': {
+      fiveHour: 41, fiveHourResets: new Date(NOW + 3_600_000).toISOString(),
+      week: 18, weekResets: new Date(NOW + 2 * 86_400_000).toISOString(), at: NOW - 5_000,
+    },
+  }, false)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const band = await $.ui.mount({ plugin: 'crab-crew', component: 'AbovePrompt', surface: 'terminal', props: {} } as never)
+  expect(await band.find({ type: 'Text', text: /^41%/ })).toBeTruthy()
+  expect(await band.find({ type: 'Text', text: /^18%/ })).toBeTruthy()
+  await band.unmount()
+})
+
+test('a limit whose reset time has passed shows 0%', async ($, on) => {
+  engine(on, [], {
+    'usage:last': {
+      fiveHour: 88, fiveHourResets: new Date(NOW - 60_000).toISOString(),
+      week: 20, weekResets: new Date(NOW + 86_400_000).toISOString(), at: NOW - 3 * 3_600_000,
+    },
+  }, false)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const band = await $.ui.mount({ plugin: 'crab-crew', component: 'AbovePrompt', surface: 'terminal', props: {} } as never)
+  expect(await band.find({ type: 'Text', text: /^88%/ })).toBeFalsy()
+  expect(await band.find({ type: 'Text', text: /^0%/ })).toBeTruthy()
+  await band.unmount()
+})
+
+test('an idle chat never overwrites newer shared usage; a fresh reply does', async ($, on) => {
+  // Another chat shared 41% a moment ago; this chat's own, older reading says 37%.
+  const clock = engine(on, [], {
+    'usage:last': {
+      fiveHour: 41, fiveHourResets: new Date(NOW + 3_600_000).toISOString(),
+      week: 18, weekResets: new Date(NOW + 2 * 86_400_000).toISOString(), at: NOW - 5_000,
+    },
+  })
+  on('session.measure', (_, e) => ({ changed: e.changed }) as never)
+  const shows = async (pattern: RegExp) => {
+    const band = await $.ui.mount({ plugin: 'crab-crew', component: 'AbovePrompt', surface: 'terminal', props: {} } as never)
+    const found = await band.find({ type: 'Text', text: pattern })
+    await band.unmount()
+    return Boolean(found)
+  }
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  expect(await shows(/^41%/)).toBe(true)
+  await clock.advance(6_000) // the shared reading is re-read every 2s: had this chat written its 37%, it would show now
+  expect(await shows(/^41%/)).toBe(true)
+  expect(await shows(/^37%/)).toBe(false)
+
+  await $.session.measure({
+    context: { window: 200_000, percent: 43 },
+    rateLimits: [{ kind: 'five_hour', percentUsed: 52, resetsAt: new Date(NOW + 3_600_000).toISOString() }],
+    changed: ['rateLimits'],
+  } as never)
+  await clock.advance(6_000)
+  expect(await shows(/^52%/)).toBe(true)
 })
