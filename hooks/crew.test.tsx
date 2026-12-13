@@ -187,6 +187,12 @@ test('the chat finishing plays the chime; an agent finishing does not; mute sile
   engine(on, [])
   const played: string[] = []
   on('audio.play', (_, e) => (played.push((e.clip as { asset: string }).asset), { value: undefined }) as never)
+  // On Windows the chime goes through Windows' own sound player instead.
+  on('process.run', (_, e) => {
+    const cmd = (e as unknown as { argv: string[] }).argv.join(' ')
+    if (/SoundPlayer/.test(cmd) && /sounds\\done\.wav/.test(cmd)) played.push('sounds/done.wav')
+    return { value: { exitCode: 0, stdout: '', stderr: '' } } as never
+  })
   on('turn.complete', () => ({ text: '' }) as never)
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
 

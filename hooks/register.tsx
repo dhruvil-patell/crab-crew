@@ -185,6 +185,25 @@ async function loadMuted($: EngineInterface) {
 
 async function chime($: EngineInterface) {
   if (await read($, muted)) return
+  const root = $.plugin.root
+  if (/^[A-Za-z]:[\\/]/.test(root)) {
+    // The Windows app doesn't play a mod's sounds, so Windows' own player does.
+    const file = `${root}\\${CHIME.asset.replace(/\//g, '\\')}`.replace(/'/g, "''")
+    const { exitCode, stderr } = await $.process.run(
+      [
+        'powershell',
+        '-NoProfile',
+        '-NonInteractive',
+        '-WindowStyle',
+        'Hidden',
+        '-Command',
+        `(New-Object System.Media.SoundPlayer '${file}').PlaySync()`,
+      ],
+      { timeoutMs: 15_000 },
+    )
+    if (exitCode !== 0) throw new Error(stderr.trim() || `PowerShell exited with ${exitCode}`)
+    return
+  }
   await $.audio.play(CHIME, { gain: 0.8 })
 }
 
