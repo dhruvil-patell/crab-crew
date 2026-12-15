@@ -1,5 +1,7 @@
 // Hand-drawn pixel art and gauges, all as SVG strings.
 
+import type { Role } from '../types'
+
 export const CLAY = '#D97757'
 export const AMBER = '#E0A33B'
 export const RED = '#E05A4F'
@@ -26,6 +28,8 @@ const PALETTE: Record<string, string> = {
   P: '#8E58A8',
   c: '#F2A7A0',
   l: '#DCEBFA',
+  r: '#B5503A',
+  m: '#D8CFC4',
 }
 
 // 16 x 14 grid. Each layer animates on its own.
@@ -58,96 +62,215 @@ const CLAWS = [
   '................', '................',
 ]
 
-type Hat = { rows: string[]; label: string }
+// ---------- jobs ----------
 
-const HATS: Record<string, Hat> = {
-  explore: {
-    label: 'detective',
-    rows: [
-      '......nnnn...GGG',
-      '.....nNnnNn.GlllG',
-      '....NnnnnnnN.GGG',
+const typeRole = (type: string): Role => {
+  const t = type.toLowerCase()
+  if (t.includes('plan')) return 'plan'
+  if (t.includes('review') || t.includes('verif')) return 'review'
+  if (/explore|search|research|fetch|web|guide/.test(t)) return 'research'
+  return 'other'
+}
+
+/** The job a tool points to, or nothing for tools that say nothing about it. */
+export function toolRole(tool: string): Role | undefined {
+  if (/^(Edit|Write|MultiEdit|NotebookEdit)$/.test(tool)) return 'build'
+  if (/^(Read|Grep|Glob|LS|WebSearch|WebFetch)$/.test(tool)) return 'research'
+  if (/^mcp__.*__[a-z_]*(search|read|get|list|find|fetch|query)/i.test(tool)) return 'research'
+  return undefined
+}
+
+/**
+ * An agent's job after it uses a tool. Planners and reviewers keep their own
+ * outfit; anyone who has started building stays a builder, so the crab doesn't
+ * change clothes on every other tool call.
+ */
+export function nextRole(type: string, current: Role | undefined, tool: string): Role | undefined {
+  const fromType = typeRole(type)
+  if (fromType === 'plan' || fromType === 'review') return fromType
+  // A search agent running a command is still searching.
+  const isShell = tool === 'Bash' || tool === 'PowerShell'
+  const fromTool = isShell && fromType === 'research' ? 'research' : toolRole(tool)
+  if (current === 'build' || !fromTool) return current
+  return fromTool
+}
+
+export const roleOf = (a: { type: string; role?: Role; lastTool: string }): Role =>
+  a.role ?? nextRole(a.type, undefined, a.lastTool) ?? typeRole(a.type)
+
+// ---------- costumes ----------
+
+// Everything is drawn on a 22 x 16 grid. The crab sits in the middle; props go
+// beside its claws, and stay above row 10 on the right, where the badge goes.
+const CRAB_X = 3
+
+type Sprite = [x: number, y: number, rows: string[]]
+
+type Costume = {
+  label: string
+  /** Worn on the head: bobs with the body. */
+  hat: Sprite[]
+  /** Lies beside the crab and stays put. */
+  still: Sprite[]
+  /** Held in the claws: two frames that take turns while working. */
+  held: [Sprite[], Sprite[]]
+}
+
+const COSTUMES: Record<Role, Costume> = {
+  // Hard hat, a swinging hammer and a stack of bricks.
+  build: {
+    label: 'builder',
+    hat: [
+      [10, 0, ['yy']],
+      [8, 1, ['yyyYYy']],
+      [7, 2, ['yyyyYYyy']],
+      [5, 3, ['YYYYYYYYYYYY']],
+      // A hi-vis band across the shell.
+      [6, 9, ['yy']],
+      [14, 9, ['yy']],
+    ],
+    still: [[0, 10, ['.rrr.', 'mmmmm', 'rr.rr', 'mmmmm', 'r.rrr']]],
+    held: [
+      [[17, 1, ['GGGGG', 'gGGGg', '..N..', '..N..', '..N..', '..N..']]],
+      [[18, 5, ['..GG', 'NNGG', '..GG', '..gg']]],
     ],
   },
-  plan: {
-    label: 'hard hat',
-    rows: ['......yyyy......', '.....yyyyyy.....', '...YYYYYYYYYY...'],
-  },
+  // Detective cap and a big magnifying glass held up to one eye, over a stack of books.
   research: {
-    label: 'reporter cap',
-    rows: ['................', '.....eeeeee.....', '....eeeeeeeeEE..'],
+    label: 'detective',
+    hat: [
+      [10, 0, ['nn']],
+      [8, 1, ['nNnnNn']],
+      [7, 2, ['nnnNNnnn']],
+      [5, 3, ['NNNnnnnnnNNN']],
+    ],
+    still: [[0, 11, ['.uuu.', 'uwwwu', 'eeee.', 'ewwwe', '.....']]],
+    held: [
+      [[11, 2, ['.GGGG.', 'GwlllG', 'GkklwG', 'GkklwG', 'GllllG', '.GGGG.']], [17, 7, ['n..', '.nn', '..n']]],
+      [[11, 2, ['.GGGG.', 'GllllG', 'GlkklG', 'GlkklG', 'GllllG', '.GGGG.']], [17, 7, ['n..', '.nn', '..n']]],
+    ],
   },
+  // A beret, a pencil and a blueprint being drawn up.
+  plan: {
+    label: 'architect',
+    hat: [
+      [13, 0, ['E']],
+      [8, 1, ['eeeeee']],
+      [6, 2, ['eeeeeeeeee']],
+      [6, 3, ['EEEEEEEE']],
+    ],
+    still: [],
+    held: [
+      [
+        [0, 2, ['UUUUU', 'uuuuu', 'uwwuu', 'uwuwu', 'uwwwu', 'uuuuu', 'UUUUU']],
+        [19, 1, ['c', 'g', 'y', 'y', 'y', 'n', 'k']],
+      ],
+      [
+        [0, 2, ['UUUUU', 'uuuuu', 'uwwwu', 'uwuwu', 'uwwwu', 'uuuuu', 'UUUUU']],
+        [19, 2, ['c', 'g', 'y', 'y', 'n', 'k']],
+      ],
+    ],
+  },
+  // A graduation cap and a clipboard filling up with ticks.
   review: {
-    label: 'wizard hat',
-    rows: ['.......p........', '......pPp.......', '....PPPPPPP.....'],
+    label: 'inspector',
+    hat: [
+      [6, 1, ['PPPPPPPPPP']],
+      [8, 2, ['pPPPPp']],
+      [9, 3, ['PPPP']],
+      [16, 2, ['y', 'y', 'Y']],
+    ],
+    still: [],
+    held: [
+      [[0, 3, ['.GGG.', 'nwwwn', 'neewn', 'nwwwn', 'nwwwn', 'nwwwn', 'nnnnn']]],
+      [[0, 3, ['.GGG.', 'nwwwn', 'neewn', 'nwwwn', 'neewn', 'nwwwn', 'nnnnn']]],
+    ],
   },
-  general: {
-    label: 'beanie',
-    rows: ['.......ww.......', '.....uuuuuu.....', '....UUUUUUUU....'],
+  // Everything else: headphones on, music going.
+  other: {
+    label: 'headphones',
+    hat: [
+      [7, 2, ['UUUUUUUU']],
+      [6, 3, ['U........U']],
+      [5, 4, ['uu........uu', 'uu........uu', 'uu........uu']],
+    ],
+    still: [],
+    held: [
+      [
+        [0, 0, ['.pp', '.p.', '.p.', 'pp.']],
+        [19, 2, ['.ee', '.e.', 'ee.']],
+      ],
+      [
+        [1, 2, ['.ee', '.e.', 'ee.']],
+        [18, 0, ['.pp', '.p.', '.p.', 'pp.']],
+      ],
+    ],
   },
 }
 
-export function hatFor(type: string): Hat {
-  const t = type.toLowerCase()
-  if (t.includes('explore') || t.includes('search')) return HATS.explore!
-  if (t.includes('plan')) return HATS.plan!
-  if (t.includes('fetch') || t.includes('research') || t.includes('web')) return HATS.research!
-  if (t.includes('review') || t.includes('verif')) return HATS.review!
-  return HATS.general!
-}
-
-const pixels = (rows: string[], dy = 0) => {
+const pixels = (rows: string[], dx = 0, dy = 0) => {
   let out = ''
   rows.forEach((row, y) => {
     for (let x = 0; x < row.length; x++) {
       const fill = PALETTE[row[x]!]
-      if (fill) out += `<rect x="${x}" y="${y + dy}" width="1" height="1" fill="${fill}"/>`
+      if (fill) out += `<rect x="${x + dx}" y="${y + dy}" width="1" height="1" fill="${fill}"/>`
     }
   })
   return out
 }
 
+const sprites = (list: Sprite[]) => list.map(([x, y, rows]) => pixels(rows, x, y)).join('')
+
 const hop = (begin: string) =>
   `<animateTransform attributeName="transform" type="translate" values="0 0;0 -1" keyTimes="0;0.5" dur="0.7s" calcMode="discrete" begin="${begin}" repeatCount="indefinite"/>`
 
+// Shows one of the two frames for half of each beat.
+const blink = (values: string) =>
+  `<animate attributeName="opacity" values="${values}" keyTimes="0;0.5" dur="0.7s" calcMode="discrete" repeatCount="indefinite"/>`
+
 const badge = (status: string) => {
   if (status === 'done') {
-    return `<circle cx="14.5" cy="12.5" r="2.4" fill="${GREEN}"/><path d="M13.4 12.6l0.8 0.8l1.5-1.6" stroke="#fff" stroke-width="0.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/>`
+    return `<circle cx="18.5" cy="13" r="2.6" fill="${GREEN}"/><path d="M17.3 13.1l0.9 0.9l1.6-1.7" stroke="#fff" stroke-width="0.65" fill="none" stroke-linecap="round" stroke-linejoin="round"/>`
   }
   if (status === 'failed' || status === 'stopped') {
     const c = status === 'failed' ? RED : MUTED
-    return `<circle cx="14.5" cy="12.5" r="2.4" fill="${c}"/><path d="M13.5 11.5l2 2M15.5 11.5l-2 2" stroke="#fff" stroke-width="0.6" stroke-linecap="round"/>`
+    return `<circle cx="18.5" cy="13" r="2.6" fill="${c}"/><path d="M17.4 11.9l2.2 2.2M19.6 11.9l-2.2 2.2" stroke="#fff" stroke-width="0.65" stroke-linecap="round"/>`
   }
   return ''
 }
 
-/** A crab wearing the hat of its agent type. Running crabs hop and snap their claws. */
-export function crab(type: string, status: string, scale = 3) {
-  const hat = hatFor(type)
+const svg = (inner: string, scale: number) =>
+  `<svg xmlns="http://www.w3.org/2000/svg" width="${22 * scale}" height="${16 * scale}" viewBox="0 0 22 16" shape-rendering="crispEdges">${inner}</svg>`
+
+/** A crab dressed for its job. Running crabs hop, snap their claws and use their props. */
+export function crab(role: Role, status: string, scale = 3) {
+  const costume = COSTUMES[role]
   const isRunning = status === 'running'
-  const body = pixels(BODY, 1) + pixels(hat.rows)
-  const claws = pixels(CLAWS, 1)
-  const legs = pixels(LEGS, 1)
+  const body = pixels(BODY, CRAB_X, 1) + sprites(costume.hat)
+  const claws = pixels(CLAWS, CRAB_X, 1)
+  const legs = pixels(LEGS, CRAB_X, 1) + sprites(costume.still)
+  const [first, second] = costume.held
   const dim = status === 'stopped' ? ' opacity="0.55"' : ''
+  // Props are drawn under the claws, so the claws look like they grip them.
   const inner = isRunning
-    ? `${legs}<g>${hop('0s')}${body}</g><g>${hop('0.35s')}${claws}</g>`
-    : `<g${dim}>${legs}${body}${claws}</g>${badge(status)}`
+    ? `${legs}<g>${hop('0s')}${body}</g><g>${blink('1;0')}${sprites(first)}</g><g opacity="0">${blink('0;1')}${sprites(second)}</g><g>${hop('0.35s')}${claws}</g>`
+    : `<g${dim}>${legs}${body}${sprites(first)}${claws}</g>${badge(status)}`
   return {
-    source: `<svg xmlns="http://www.w3.org/2000/svg" width="${17 * scale}" height="${15 * scale}" viewBox="0 0 17 15" shape-rendering="crispEdges">${inner}</svg>`,
-    width: 17 * scale,
-    height: 15 * scale,
-    alt: `${hat.label} crab, ${status}`,
+    source: svg(inner, scale),
+    width: 22 * scale,
+    height: 16 * scale,
+    alt: `${costume.label} crab, ${status}`,
   }
 }
 
 /** A sleeping crab for the empty state. */
 export function sleepyCrab(scale = 4) {
   const closed = BODY.map((r, i) => (i === 3 ? '................' : i === 4 ? '....kk....kk....' : r))
-  const z = `<text x="12" y="3" font-size="3" font-family="${FONT}" fill="${MUTED}">z<animate attributeName="opacity" values="0;1;0" dur="2.4s" repeatCount="indefinite"/></text>`
+  const z = `<text x="15" y="3" font-size="3" font-family="${FONT}" fill="${MUTED}">z<animate attributeName="opacity" values="0;1;0" dur="2.4s" repeatCount="indefinite"/></text>`
   return {
-    source: `<svg xmlns="http://www.w3.org/2000/svg" width="${17 * scale}" height="${15 * scale}" viewBox="0 0 17 15" shape-rendering="crispEdges"><g opacity="0.85">${pixels(LEGS, 1)}${pixels(closed, 1)}${pixels(CLAWS, 1)}</g>${z}</svg>`,
-    width: 17 * scale,
-    height: 15 * scale,
+    source: svg(`<g opacity="0.85">${pixels(LEGS, CRAB_X, 1)}${pixels(closed, CRAB_X, 1)}${pixels(CLAWS, CRAB_X, 1)}</g>${z}`, scale),
+    width: 22 * scale,
+    height: 16 * scale,
     alt: 'Sleeping crab',
   }
 }

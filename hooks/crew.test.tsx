@@ -1,6 +1,8 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
+import { nextRole, roleOf } from './art'
+
 const NOW = 1_800_000_000_000
 
 const PANE = {
@@ -272,3 +274,33 @@ test('an idle chat never overwrites newer shared usage; a fresh reply does', asy
   await clock.advance(6_000)
   expect(await shows(/^52%/)).toBe(true)
 })
+
+test('the crab dresses for the job its tools show', () => {
+  expect(nextRole('general-purpose', undefined, 'Grep')).toBe('research')
+  expect(nextRole('general-purpose', 'research', 'Edit')).toBe('build')
+  expect(nextRole('general-purpose', 'build', 'Read')).toBe('build')
+  expect(nextRole('Explore', undefined, 'Bash')).toBe('research')
+  expect(nextRole('general-purpose', undefined, 'Bash')).toBe(undefined)
+  expect(nextRole('general-purpose', 'research', 'PowerShell')).toBe('research')
+  expect(nextRole('Plan', undefined, 'Read')).toBe('plan')
+  expect(roleOf({ type: 'code-review', lastTool: '' })).toBe('review')
+  expect(roleOf({ type: 'Explore', lastTool: '' })).toBe('research')
+  expect(roleOf({ type: 'general-purpose', lastTool: 'Write' })).toBe('build')
+  expect(roleOf({ type: 'claude', lastTool: 'SubagentHandback' })).toBe('other')
+})
+
+test('the strip crab changes outfit with this chat', async ($, on) => {
+  engine(on, [])
+  on('tool.call', () => ({ result: 'ok' }) as never)
+  on('turn.complete', () => ({ text: '' }) as never)
+  on('process.run', () => ({ value: { exitCode: 0, stdout: '', stderr: '' } }) as never)
+  on('audio.play', () => ({ value: undefined }) as never)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const band = await $.ui.mount({ plugin: 'crab-crew', component: 'AbovePrompt', surface: 'desktop', props: {} } as never)
+  await $.tool.call({ tool: 'Edit', input: {}, tool_use_id: 't1' } as never)
+  expect(JSON.stringify(await band.findAll({ type: 'Svg' }))).toContain('builder crab, running')
+  await $.turn.complete({ answer: 'done', durationMs: 1, isAborted: false } as never)
+  expect(JSON.stringify(await band.findAll({ type: 'Svg' }))).toContain('detective crab, running')
+  await band.unmount()
+})
+

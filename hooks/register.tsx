@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren, SessionRateLimit, TurnUsage } from 'claude-code'
 
 import type { Agent, Crew, HistoryItem, Meters, SharedLimits } from '../types'
-import { AMBER, CLAY, GREEN, MUTED, RED, bar, crab, sleepyCrab, tile } from './art'
+import { AMBER, CLAY, GREEN, MUTED, RED, bar, crab, nextRole, roleOf, sleepyCrab, tile, toolRole } from './art'
 import type { Gauge } from './art'
 
 const PANE = 'crab-crew'
@@ -28,6 +28,8 @@ const clockNow = atom({ plugin: 'crab-crew', key: 'now' } as const, 0)
 const history = atom({ plugin: 'crab-crew', key: 'history' } as const, [], { shape: 'history-1' })
 const showAll = atom({ plugin: 'crab-crew', key: 'showAll' } as const, false)
 const muted = atom({ plugin: 'crab-crew', key: 'muted' } as const, false)
+// What this chat itself is up to, for the little crab in the strip.
+const doing = atom({ plugin: 'crab-crew', key: 'doing' } as const, { role: 'other', busy: false })
 
 // The finish chime, a mute switch every chat shares, and the usage every chat shares.
 const CHIME = { asset: 'sounds/done.wav' } as const
@@ -480,6 +482,7 @@ export const register: Register = on => {
   }).catch(($, e, next) => next(e))
 
   on('turn.step', async function* ($, e, next) {
+    if (!e.agentId && !(await read($, doing)).busy) await update($, doing, () => ({ role: 'other' as const, busy: true }))
     const result = yield* next(e)
     const usage = result.usage
     if (usage && e.agentId) {
@@ -496,7 +499,20 @@ export const register: Register = on => {
   })
 
   on('tool.call', async ($, e, next) => {
-    if (e.agentId) await setAgent($, e.agentId, a => ({ ...a, status: 'running', endedAt: 0, tools: a.tools + 1, lastTool: e.tool }))
+    if (e.agentId) {
+      await setAgent($, e.agentId, a => ({
+        ...a,
+        status: 'running',
+        endedAt: 0,
+        tools: a.tools + 1,
+        lastTool: e.tool,
+        role: nextRole(a.type, a.role, e.tool),
+      }))
+    } else {
+      // This chat's crab changes clothes as the work changes.
+      const role = toolRole(e.tool)
+      if (role && (await read($, doing)).role !== role) await update($, doing, () => ({ role, busy: true }))
+    }
     return next(e)
   }).catch(($, e, next) => next(e))
 
@@ -511,9 +527,10 @@ export const register: Register = on => {
       quietly(publish($))
       const finished = (await read($, agents)).find(a => a.id === e.agentId)
       if (finished) quietly(remember($, finished))
-    } else if (!e.isAborted) {
+    } else {
+      await update($, doing, d => ({ ...d, busy: false }))
       // The chat itself finished: a soft two-note chime (agents finishing stay quiet).
-      quietly(chime($))
+      if (!e.isAborted) quietly(chime($))
     }
     return next(e)
   }).catch(($, e, next) => next(e))
@@ -526,15 +543,17 @@ export const register: Register = on => {
 
     const now = (await read($, clockNow)) || (await $.clock.now())
     const list = gauges(await read($, meters), now)
-    const running =
-      (await read($, agents)).filter(a => a.status === 'running').length +
-      (await read($, others)).reduce((n, c) => n + c.agents.filter(a => a.status === 'running').length, 0)
+    const mine = (await read($, agents)).filter(a => a.status === 'running')
+    const all = [...mine, ...(await read($, others)).flatMap(c => c.agents.filter(a => a.status === 'running'))]
+    const running = all.length
+    const chat = await read($, doing)
     const table = $.ui.resolve(e)
     const { Box, Text, Button } = table
     const Svg = e.surface !== 'terminal' && 'Svg' in table ? table.Svg : undefined
     const contextColor = heat((await read($, meters)).context ?? 0)
     const isMuted = await read($, muted)
-    const mini = crab('general', running ? 'running' : 'done', 1.5)
+    // Dressed for this chat's work, or else for the first agent's.
+    const mini = crab(chat.busy || !all[0] ? chat.role : roleOf(all[0]), 'running', 2)
 
     return (
       <Box flexDirection="column">
@@ -559,8 +578,8 @@ export const register: Register = on => {
             )}
           </Box>
           <Box flexDirection="row" alignItems="center" gap={1} flexShrink={0}>
-            {Svg && running > 0 && (
-              <Svg source={mini.source} alt="" width={mini.width} height={mini.height} isInteractive />
+            {Svg && (chat.busy || running > 0) && (
+              <Svg source={mini.source} alt={mini.alt} width={mini.width} height={mini.height} isInteractive />
             )}
             <Button key="crew-open" plain onPress={() => togglePane($)}>
               <Text color={running ? CLAY : MUTED}>{running ? `${running} running` : 'Crew'}</Text>
@@ -616,7 +635,7 @@ export const register: Register = on => {
     const card = (a: Agent) => {
       const isRunning = a.status === 'running'
       const color = isRunning ? CLAY : a.status === 'done' ? GREEN : a.status === 'failed' ? RED : MUTED
-      const sprite = isNarrow ? crab(a.type, a.status, 2) : crab(a.type, a.status)
+      const sprite = crab(roleOf(a), a.status, isNarrow ? 2 : 3)
       const ctx = Math.min(1, a.contextTokens / window)
       const ctxBar = bar(ctx, heat(ctx * 100), isNarrow ? 80 : 120)
       const word = isRunning ? 'working' : a.status
@@ -685,7 +704,7 @@ export const register: Register = on => {
       return (
         <Box flexDirection="row" alignItems="center" gap={1}>
           {Svg && shown.map(a => {
-            const s = crab(a.type, 'running', 2)
+            const s = crab(roleOf(a), 'running', 2)
             return <Svg key={a.id} source={s.source} alt={s.alt} width={s.width} height={s.height} isInteractive />
           })}
           <Text color={allRunning.length ? CLAY : MUTED} wrap="truncate">
@@ -707,7 +726,7 @@ export const register: Register = on => {
 
     const historyRow = (item: HistoryItem) => {
       const color = item.status === 'done' ? GREEN : item.status === 'failed' ? RED : MUTED
-      const s = crab(item.type, item.status, 1.5)
+      const s = crab(roleOf(item), item.status, 1.5)
       return (
         <Box key={item.id} flexDirection="row" alignItems="center" gap={1}>
           {Svg ? (

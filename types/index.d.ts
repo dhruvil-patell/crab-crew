@@ -1,5 +1,8 @@
 export type AgentStatus = 'running' | 'done' | 'failed' | 'stopped'
 
+/** What a crab is dressed for. */
+export type Role = 'build' | 'research' | 'plan' | 'review' | 'other'
+
 export type Agent = {
   id: string
   title: string
@@ -8,6 +11,8 @@ export type Agent = {
   status: AgentStatus
   tools: number
   lastTool: string
+  /** The job its tools show it doing; absent until one does. */
+  role?: Role
   contextTokens: number
   startedAt: number
   endedAt: number
@@ -53,6 +58,7 @@ declare module 'claude-code' {
       now: number
       showAll: boolean
       muted: boolean
+      doing: { role: Role; busy: boolean }
     }
   }
 }
