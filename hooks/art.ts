@@ -210,6 +210,23 @@ const COSTUMES: Record<Role, Costume> = {
   },
 }
 
+// Drawings repeat (a few jobs x a few states) and are rebuilt on every repaint, so each is
+// built once. The cap keeps a ticking value, like the cache countdown, from growing it forever.
+const MEMO_CAP = 96
+function memo<A extends unknown[], R>(make: (...a: A) => R): (...a: A) => R {
+  const seen = new Map<string, R>()
+  return (...a) => {
+    const key = a.length === 1 && typeof a[0] === 'string' ? a[0] : JSON.stringify(a)
+    let hit = seen.get(key)
+    if (hit === undefined) {
+      if (seen.size >= MEMO_CAP) seen.clear()
+      hit = make(...a)
+      seen.set(key, hit)
+    }
+    return hit
+  }
+}
+
 const pixels = (rows: string[], dx = 0, dy = 0) => {
   let out = ''
   rows.forEach((row, y) => {
@@ -245,7 +262,7 @@ const svg = (inner: string, scale: number) =>
   `<svg xmlns="http://www.w3.org/2000/svg" width="${22 * scale}" height="${16 * scale}" viewBox="0 0 22 16" shape-rendering="crispEdges">${inner}</svg>`
 
 /** A crab dressed for its job. Running crabs hop, snap their claws and use their props. */
-export function crab(role: Role, status: string, scale = 3) {
+export const crab = memo(function crab(role: Role, status: string, scale = 3) {
   const costume = COSTUMES[role]
   const isRunning = status === 'running'
   const body = pixels(BODY, CRAB_X, 1) + sprites(costume.hat)
@@ -263,29 +280,36 @@ export function crab(role: Role, status: string, scale = 3) {
     height: 16 * scale,
     alt: `${costume.label} crab, ${status}`,
   }
-}
+})
 
 // ---------- the done crab ----------
 
 // The crab that crawls onto the screen when a chat finishes: party hat, one claw
-// cheering, the other holding up a sign. Green check: done. Amber question mark:
-// it needs you. Red cross: it stopped short.
+// cheering, the other holding up a sign. Green check: all done. Blue dots: still
+// working, only part of it is done. Amber question mark: it needs you. Red cross: it stopped short.
 
-export type Outcome = 'done' | 'asks' | 'failed'
+export type Outcome = 'done' | 'working' | 'asks' | 'failed'
 
 const CHEER_CLAW = ['b.b', 'bbb', '.b.', '.bb', '..b', '..b']
 const HELD_CLAW = ['b.b', 'bbb', '.b.', 'bb.']
 const PARTY_HAT = ['.yy.', '.pp.', 'pyyp', 'pppppp']
 
-const SIGNS: Record<Outcome, string[]> = {
-  done: ['.eeeee.', 'eeeeeee', 'eeeeewe', 'eeeewee', 'eweweee', 'eeweeee', '.eeeee.'],
-  asks: ['.aaaaa.', 'aawwwaa', 'awaaawa', 'aaaawaa', 'aaawaaa', 'aaaaaaa', '.aawaa.'],
-  failed: ['.RRRRR.', 'RwRRRwR', 'RRwRwRR', 'RRRwRRR', 'RRwRwRR', 'RwRRRwR', '.RRRRR.'],
+// Each sign has one drawing per walking frame.
+const SIGNS: Record<Outcome, string[][]> = {
+  done: [['.eeeee.', 'eeeeeee', 'eeeeewe', 'eeeewee', 'eweweee', 'eeweeee', '.eeeee.']],
+  // Dots filling in, like a message being written.
+  working: [
+    ['.uuuuu.', 'uuuuuuu', 'uuuuuuu', 'uwuwuuu', 'uuuuuuu', 'uuuuuuu', '.uuuuu.'],
+    ['.uuuuu.', 'uuuuuuu', 'uuuuuuu', 'uwuwuwu', 'uuuuuuu', 'uuuuuuu', '.uuuuu.'],
+  ],
+  asks: [['.aaaaa.', 'aawwwaa', 'awaaawa', 'aaaawaa', 'aaawaaa', 'aaaaaaa', '.aawaa.']],
+  failed: [['.RRRRR.', 'RwRRRwR', 'RRwRwRR', 'RRRwRRR', 'RRwRwRR', 'RwRRRwR', '.RRRRR.']],
 }
 
 /** The two walking frames of the done crab as plain pixels, which Windows draws itself. */
-export function doneFrames(outcome: Outcome): [number, number, string][][] {
+export const doneFrames = memo(function doneFrames(outcome: Outcome): [number, number, string][][] {
   const isParty = outcome === 'done'
+  const isBuilding = outcome === 'working'
   return [0, 1].map(step => {
     const confetti: Sprite[] = !isParty
       ? []
@@ -299,10 +323,11 @@ export function doneFrames(outcome: Outcome): [number, number, string][][] {
     const layers: Sprite[] = [
       [CRAB_X + step, 1, LEGS],
       [CRAB_X, 1, BODY],
-      ...(isParty ? hat : []),
+      // Done: a party hat. Still working: a hard hat.
+      ...(isParty ? hat : isBuilding ? COSTUMES.build.hat : []),
       // The cheering claw waves; the other holds the sign from underneath.
       [CRAB_X, 3 - step, CHEER_CLAW],
-      [17, step, SIGNS[outcome]],
+      [17, step, SIGNS[outcome][step % SIGNS[outcome].length]!],
       [16, 7 + step, HELD_CLAW],
       ...confetti,
     ]
@@ -317,10 +342,10 @@ export function doneFrames(outcome: Outcome): [number, number, string][][] {
     }
     return [...out.values()]
   })
-}
+})
 
 /** A sleeping crab for the empty state. */
-export function sleepyCrab(scale = 4) {
+export const sleepyCrab = memo(function sleepyCrab(scale = 4) {
   const closed = BODY.map((r, i) => (i === 3 ? '................' : i === 4 ? '....kk....kk....' : r))
   const z = `<text x="15" y="3" font-size="3" font-family="${FONT}" fill="${MUTED}">z<animate attributeName="opacity" values="0;1;0" dur="2.4s" repeatCount="indefinite"/></text>`
   return {
@@ -329,7 +354,7 @@ export function sleepyCrab(scale = 4) {
     height: 16 * scale,
     alt: 'Sleeping crab',
   }
-}
+})
 
 export type Gauge = { label: string; value: string; sub: string; fill: number; color: string }
 
@@ -343,7 +368,7 @@ const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;')
 export const TILE_W = 140
 export const TILE_H = 44
 
-export function tile(g: Gauge) {
+export const tile = memo(function tile(g: Gauge) {
   const r = 15
   const C = 2 * Math.PI * r
   const fill = Math.max(0, Math.min(1, g.fill))
@@ -362,17 +387,17 @@ export function tile(g: Gauge) {
     width: TILE_W,
     height: TILE_H,
   }
-}
+})
 
 /** A thin context bar under an agent's card. */
-export function bar(fraction: number, color: string, width = 120) {
+export const bar = memo(function bar(fraction: number, color: string, width = 120) {
   const filled = Math.round(Math.max(0, Math.min(1, fraction)) * width)
   return {
     source: `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="4" viewBox="0 0 ${width} 4"><rect width="${width}" height="4" rx="2" fill="${MUTED}" opacity="0.22"/>${filled > 0 ? `<rect width="${filled}" height="4" rx="2" fill="${color}"/>` : ''}</svg>`,
     width,
     height: 4,
   }
-}
+})
 
 
 // ---------- the terminal ----------
@@ -434,14 +459,15 @@ const paint = (rows: string[], hat: string) =>
   rows.map(row => Array.from(row, key => PALETTE[key === 'h' ? hat : key]))
 
 /** The terminal's crab. A running one changes pose as `frame` alternates between 0 and 1. */
+const termPose = memo((role: Role, isSnap: boolean) => encode(paint(isSnap ? SNAP : SMALL, HATS[role])))
 export function termCrab(role: Role, status: string, frame = 0) {
-  return encode(paint(status === 'running' && frame % 2 ? SNAP : SMALL, HATS[role]))
+  return termPose(role, status === 'running' && frame % 2 === 1)
 }
 
-export function termSleepyCrab() {
+export const termSleepyCrab = memo(function termSleepyCrab() {
   // No hat, and shut eyes.
   return encode(paint(SMALL.map((r, i) => (i === 0 ? '...........' : i === 1 ? 'b..kk.kk..b' : r)), 'g'))
-}
+})
 
 /** The job's name, for the terminal's strip. */
 export const roleLabel = (role: Role) => COSTUMES[role].label

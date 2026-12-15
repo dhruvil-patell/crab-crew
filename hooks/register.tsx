@@ -1,9 +1,11 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren, SessionRateLimit, TurnUsage } from 'claude-code'
 
-import type { Agent, Crew, HistoryItem, Meters, SharedLimits } from '../types'
+import type { Agent, AwakeHold, Crew, HistoryItem, Meters, SharedLimits } from '../types'
 import { AMBER, CLAY, GREEN, MUTED, RED, bar, crab, doneFrames, nextRole, roleOf, sleepyCrab, termCrab, termSleepyCrab, roleLabel, tile, toolRole } from './art'
 import type { Gauge, Outcome } from './art'
+import { applyPlan, leftInPlan, signalsMore } from './progress'
+import type { Step } from './progress'
 
 const PANE = 'crab-crew'
 const KEY = 'crew:'
@@ -28,6 +30,8 @@ const clockNow = atom({ plugin: 'crab-crew', key: 'now' } as const, 0)
 const history = atom({ plugin: 'crab-crew', key: 'history' } as const, [], { shape: 'history-1' })
 const showAll = atom({ plugin: 'crab-crew', key: 'showAll' } as const, false)
 const muted = atom({ plugin: 'crab-crew', key: 'muted' } as const, false)
+const awake = atom({ plugin: 'crab-crew', key: 'awake' } as const, false)
+const askAway = atom({ plugin: 'crab-crew', key: 'askAway' } as const, true)
 // What this chat itself is up to, for the little crab in the strip.
 const doing = atom({ plugin: 'crab-crew', key: 'doing' } as const, { role: 'other', busy: false })
 
@@ -35,6 +39,8 @@ const doing = atom({ plugin: 'crab-crew', key: 'doing' } as const, { role: 'othe
 const CHIME = { asset: 'sounds/done.wav' } as const
 const MUTED_KEY = 'pref:muted'
 const LIMITS_KEY = 'usage:last'
+// One switch for every pop-up the mod opens by itself. (The key keeps its first name so saved choices still hold.)
+const ASK_KEY = 'pref:askpopup'
 
 // The history of finished agents, shared by every chat on this computer.
 const HISTORY = 'history'
@@ -109,8 +115,13 @@ function gauges(m: Meters, now: number): Gauge[] {
 
 // ---------- engine work ----------
 
+// Each chat's context window size, learned whenever the meters refresh, so painting the pane
+// (every second while agents run) doesn't ask the engine for it again.
+const windows = new Map<string, number>()
+
 async function refreshMeters($: EngineInterface) {
   const usage = await $.session.usage()
+  windows.set(await $.session.id(), usage.context.window || 200_000)
   await update($, meters, m => ({
     ...m,
     context: usage.context.percent ?? null,
@@ -185,6 +196,18 @@ async function loadMuted($: EngineInterface) {
   if ((await read($, muted)) !== isMuted) await update($, muted, () => isMuted)
 }
 
+// Pop-ups (the permission ask and the screen crab): on unless switched off. Every chat shares the choice.
+async function loadAsk($: EngineInterface) {
+  const isOn = (await $.store.get(ASK_KEY)) !== false
+  if ((await read($, askAway)) !== isOn) await update($, askAway, () => isOn)
+}
+
+async function toggleAsk($: EngineInterface) {
+  const isOn = !(await read($, askAway))
+  await update($, askAway, () => isOn)
+  quietly($.store.set(ASK_KEY, isOn))
+}
+
 async function chime($: EngineInterface) {
   if (await read($, muted)) return
   const root = $.plugin.root
@@ -222,6 +245,90 @@ async function toggleSound($: EngineInterface) {
   }
 }
 
+// ---------- insomnia: keep the computer awake ----------
+
+// One chat holds the computer awake for all of them. It says so in the shared store
+// every few seconds, so if that chat goes away the hold is seen to be over.
+const AWAKE_KEY = 'awake'
+const AWAKE_FRESH = 60_000
+const awakeLoops = new Set<string>()
+
+const isHeld = (held: AwakeHold | undefined, now: number): held is AwakeHold =>
+  Boolean(held && typeof held.at === 'number' && now - held.at < AWAKE_FRESH)
+
+const tidy = (sid: string) => sid.replace(/[^\w-]/g, '')
+
+// The helper watches for this file and lets go of the computer when it appears.
+const stopHolding = ($: EngineInterface, owner: string, how: 'stop' | 'clear') =>
+  $.process.run(
+    [
+      ...POWERSHELL,
+      '-Command',
+      `$f = Join-Path $env:TEMP 'crab-crew-awake-${tidy(owner)}.stop'; ${how === 'stop' ? 'New-Item -Force -ItemType File $f | Out-Null' : 'Remove-Item -Force -ErrorAction SilentlyContinue $f'}`,
+    ],
+    { timeoutMs: 15_000 },
+  )
+
+// Holds the computer awake for as long as this chat is the one the shared store names.
+async function holdAwake($: EngineInterface, sid: string) {
+  if (awakeLoops.has(sid)) return
+  awakeLoops.add(sid)
+  try {
+    for (;;) {
+      const held = (await $.store.get(AWAKE_KEY)) as AwakeHold | undefined
+      if (!isHeld(held, await $.clock.now()) || held.owner !== sid) break
+      const { exitCode, stderr } = await $.process.run(
+        [...POWERSHELL, '-ExecutionPolicy', 'Bypass', '-File', `${$.plugin.root}\\scripts\\awake.ps1`, tidy(sid), '540'],
+        { timeoutMs: 580_000 },
+      )
+      if (exitCode !== 0) throw new Error(stderr.trim().slice(0, 200) || `PowerShell exited with ${exitCode}`)
+    }
+  } catch (err) {
+    await $.store.delete(AWAKE_KEY)
+    await update($, awake, () => false)
+    await $.ui.toast(`Couldn't keep the computer awake: ${err instanceof Error ? err.message : String(err)}`)
+  } finally {
+    awakeLoops.delete(sid)
+  }
+}
+
+async function loadAwake($: EngineInterface) {
+  const held = (await $.store.get(AWAKE_KEY)) as AwakeHold | undefined
+  const isOn = isHeld(held, await $.clock.now())
+  if ((await read($, awake)) !== isOn) await update($, awake, () => isOn)
+  // A chat that reloaded while holding the computer awake picks the hold back up.
+  if (isOn && held.owner === (await $.session.id())) quietly(holdAwake($, held.owner))
+}
+
+// The Insomnia button: stops the computer sleeping until pressed again, from any chat.
+async function toggleAwake($: EngineInterface) {
+  if (!/^[A-Za-z]:[\\/]/.test($.plugin.root)) {
+    await $.ui.toast('Insomnia only works on Windows.')
+    return
+  }
+  const sid = await $.session.id()
+  const held = (await $.store.get(AWAKE_KEY)) as AwakeHold | undefined
+  if (isHeld(held, await $.clock.now())) {
+    await $.store.delete(AWAKE_KEY)
+    await update($, awake, () => false)
+    quietly(stopHolding($, held.owner, 'stop'))
+    return
+  }
+  await $.store.set(AWAKE_KEY, { owner: sid, at: await $.clock.now() } satisfies AwakeHold)
+  await update($, awake, () => true)
+  await stopHolding($, sid, 'clear')
+  quietly(holdAwake($, sid))
+}
+
+// While this chat is the one holding the computer awake, keep saying so.
+async function keepSaying($: EngineInterface) {
+  const sid = await $.session.id()
+  const held = (await $.store.get(AWAKE_KEY)) as AwakeHold | undefined
+  if (isHeld(held, await $.clock.now()) && held.owner === sid) {
+    await $.store.set(AWAKE_KEY, { owner: sid, at: await $.clock.now() } satisfies AwakeHold)
+  }
+}
+
 // ---------- the crab that crawls onto the screen ----------
 
 // Prints the program whose window is in front, or "minimized" if that window is tucked away.
@@ -256,7 +363,7 @@ const clip = (s: string, max = 70) => {
 }
 
 // Half a sentence about the reply, taken from the reply itself, so it costs no tokens.
-function gist(answer: string): { text: string; asks: boolean } {
+function gist(answer: string, max = 70): { text: string; asks: boolean } {
   const lines = answer
     .replace(/```[\s\S]*?```/g, '')
     .split('\n')
@@ -268,16 +375,19 @@ function gist(answer: string): { text: string; asks: boolean } {
   const last = lines[lines.length - 1] ?? ''
   if (last.endsWith('?')) {
     const all = sentences(last)
-    return { text: clip(`Needs you: ${all[all.length - 1]}`), asks: true }
+    return { text: clip(`Needs you: ${all[all.length - 1]}`, max), asks: true }
   }
   const all = lines.flatMap(sentences)
   // Openers like "Glad it works." say nothing about what got done.
   const told = all.find(x => x.split(' ').length >= 4) ?? all[0]
-  return { text: told ? clip(told.replace(/[.:]$/, '')) : 'finished replying', asks: false }
+  return { text: told ? clip(told.replace(/[.:]$/, ''), max) : 'finished replying', asks: false }
 }
 
 // PowerShell reads its input in the old Windows alphabet, so send plain ASCII.
 const ascii = (s: string) => s.replace(/[\u007f-\uffff]/g, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`)
+
+// Each chat's plan list, kept to tell finished work from work that is only partly done.
+const plans = new Map<string, Step[]>()
 
 // Terminal chats: their window is the terminal, so "is the Claude app in front" says nothing about them.
 const inTerminal = new Set<string>()
@@ -285,10 +395,21 @@ const inTerminal = new Set<string>()
 // A chat finished. Every bell comes with a crab that says which chat and what got done,
 // and the crab rings it as the words appear. Muted, the crab only comes if you're away.
 async function announce($: EngineInterface, answer: string, isFailed: boolean) {
+  const sid = await $.session.id()
+  // Is this chat's work really all done? Steps left in its plan, agents still running, or a reply that says more is left.
+  const left = leftInPlan(plans.get(sid) ?? [])
+  const agentsGoing = (await read($, agents)).filter(a => a.status === 'running').length
+  const unfinished = left
+    ? `${left.done} of ${left.total} steps done`
+    : agentsGoing
+      ? `${agentsGoing} agent${agentsGoing === 1 ? '' : 's'} still working`
+      : signalsMore(answer)
+        ? 'More to do'
+        : ''
   const root = $.plugin.root
   const isMuted = await read($, muted)
-  // The crab is a Windows window: elsewhere there is only the bell.
-  if (!/^[A-Za-z]:[\\/]/.test(root)) return chime($)
+  // The crab is a Windows window: elsewhere there is only the bell. With pop-ups off it is the same.
+  if (!/^[A-Za-z]:[\\/]/.test(root) || (await $.store.get(ASK_KEY)) === false) return chime($)
   let front = 'not checked'
   // The last attempt is kept, so a crab that never showed can be explained.
   const note = (result: string) =>
@@ -302,8 +423,12 @@ async function announce($: EngineInterface, answer: string, isFailed: boolean) {
   let hasRung = false
   try {
     const chat = (await read($, title)) || 'Claude'
-    const { text, asks } = gist(answer)
-    const outcome: Outcome = isFailed ? 'failed' : asks ? 'asks' : 'done'
+    const said = gist(answer, unfinished ? 56 : 70)
+    // Only a check means everything asked for is finished. A question after a plan that is fully
+    // done ("Should I push it?") is still a finished job; with no plan to go by, a question gets the amber sign.
+    const hasPlan = (plans.get(sid)?.length ?? 0) > 0
+    const outcome: Outcome = isFailed ? 'failed' : unfinished ? 'working' : said.asks && !hasPlan ? 'asks' : 'done'
+    const text = unfinished ? `${unfinished} · ${said.text}` : said.text
     const frames = doneFrames(outcome)
     note('crawling')
     const { exitCode, stdout, stderr } = await $.process.run(
@@ -311,6 +436,10 @@ async function announce($: EngineInterface, answer: string, isFailed: boolean) {
       { stdin: ascii(JSON.stringify({ chat, text, outcome, ring: !isMuted, frames })), timeoutMs: 40_000 },
     )
     hasRung = stdout.includes('rang')
+    // A click on the crab's words opens this chat; its + queues a message for it.
+    const self: ChatRef = { sid: 'self', title: chat }
+    if (/^open$/m.test(stdout)) quietly(openChat($, self))
+    else if (/^queue$/m.test(stdout)) quietly(queueFor($, self))
     if (exitCode !== 0) throw new Error(stderr.trim().slice(0, 200) || `PowerShell exited with ${exitCode}`)
     note('shown')
   } catch (err) {
@@ -322,6 +451,149 @@ async function announce($: EngineInterface, answer: string, isFailed: boolean) {
   }
 }
 
+// ---------- permission asks that find you away from Claude ----------
+
+// Programs that count as "looking at a terminal chat".
+const TERMINALS = new Set(['windowsterminal', 'wt', 'powershell', 'pwsh', 'cmd', 'conhost', 'alacritty', 'wezterm-gui', 'mintty', 'code'])
+
+// What the call is about, in a line or two a person can read at a glance.
+function describeCall(input: unknown): string {
+  const o = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>
+  const first = [o.command, o.file_path, o.path, o.url, o.pattern, o.query, o.description].find(v => typeof v === 'string' && v)
+  const text = typeof first === 'string' ? first : JSON.stringify(o)
+  return clip(text.replace(/\s+/g, ' ').trim(), 220)
+}
+
+const DENIED =
+  'The user pressed "Don\'t allow" on the pop-up. Do not retry this or look for a way around it. ' +
+  'Stop now, tell the user briefly what you were about to do, and wait for them to come back and say what to do instead.'
+
+/**
+ * When Claude needs a yes or no and you're in another program, a small window pops up with two
+ * buttons. Returns the answer, or nothing to leave the question to the normal dialog: that is
+ * what happens when you're looking at Claude, when the pop-up is switched off, when it can't open
+ * and when nobody presses anything. It never answers by itself.
+ */
+async function askPerson($: EngineInterface, tool: string, input: unknown) {
+  const root = $.plugin.root
+  // The last ask is kept, like the screen crab's, so a pop-up that never showed can be explained.
+  const note = (result: string, front = '') =>
+    quietly($.store.set('ask:last', { at: new Date().toISOString(), tool, front, result }))
+  if (!/^[A-Za-z]:[\\/]/.test(root)) return note('left to the dialog: not Windows')
+  if ((await $.store.get(ASK_KEY)) === false) return note('left to the dialog: pop-ups are off')
+  const sid = await $.session.id()
+  const front = await frontApp($)
+  if (inTerminal.has(sid) ? TERMINALS.has(front) : front === 'claude') {
+    return note(`left to the dialog: you are looking at ${inTerminal.has(sid) ? 'the terminal' : 'Claude'} (${front})`, front)
+  }
+  note('popup shown', front)
+  try {
+    const { exitCode, stdout } = await $.process.run(
+      [...POWERSHELL, '-STA', '-ExecutionPolicy', 'Bypass', '-File', `${root}\\scripts\\ask.ps1`],
+      {
+        stdin: ascii(
+          JSON.stringify({
+            chat: (await read($, title)) || 'Claude',
+            tool: tool.replace(/^mcp__[^_]+__/, ''),
+            detail: describeCall(input),
+            ring: !(await read($, muted)),
+            frames: doneFrames('asks'),
+          }),
+        ),
+        timeoutMs: 600_000, // ten minutes at most; after that the normal dialog asks
+      },
+    )
+    const said = stdout.trim().split(/\s+/).pop()
+    if (exitCode === 0 && (said === 'allow' || said === 'deny')) {
+      note(`answered: ${said}`, front)
+      return said
+    }
+    note(`left to the dialog: no button pressed (exit ${exitCode})`, front)
+  } catch (err) {
+    note(`left to the dialog: pop-up failed: ${err instanceof Error ? err.message : String(err)}`, front)
+  }
+  return undefined
+}
+
+// ---------- opening a chat, and queueing something for it ----------
+
+// A chat as the pane names it. "self" stands for this chat.
+type ChatRef = { sid: string; title: string; surface?: 'terminal' | 'desktop' }
+
+const QUEUE = 'queue:'
+
+async function resolveChat($: EngineInterface, chat: ChatRef): Promise<Required<ChatRef>> {
+  const mine = await $.session.id()
+  const sid = chat.sid === 'self' ? mine : chat.sid
+  const surface = chat.surface ?? (sid === mine && inTerminal.has(mine) ? 'terminal' : 'desktop')
+  return { sid, title: chat.title, surface }
+}
+
+// Brings the window the chat runs in to the front: the Claude app, or its terminal.
+async function openChat($: EngineInterface, ref: ChatRef) {
+  if (!/^[A-Za-z]:[\\/]/.test($.plugin.root)) {
+    await $.ui.toast('Opening a chat only works on Windows.')
+    return
+  }
+  const chat = await resolveChat($, ref)
+  const where = chat.surface === 'terminal' ? 'terminal' : 'Claude app'
+  try {
+    const { exitCode } = await $.process.run(
+      [...POWERSHELL, '-ExecutionPolicy', 'Bypass', '-File', `${$.plugin.root}\\scripts\\focus.ps1`, chat.surface, chat.title],
+      { timeoutMs: 15_000 },
+    )
+    if (exitCode !== 0) await $.ui.toast(`Couldn't find the ${where} window for "${chat.title}".`)
+  } catch (err) {
+    await $.ui.toast(`Couldn't open the ${where}: ${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
+// Asks what to queue, then holds it until the chat is free. This chat sends it straight away
+// (it waits its turn); another chat finds it in the shared store and sends it itself.
+async function queueFor($: EngineInterface, ref: ChatRef) {
+  if (!/^[A-Za-z]:[\\/]/.test($.plugin.root)) {
+    await $.ui.toast('Queueing from here only works on Windows.')
+    return
+  }
+  const chat = await resolveChat($, ref)
+  try {
+    const { exitCode, stdout } = await $.process.run(
+      [...POWERSHELL, '-STA', '-ExecutionPolicy', 'Bypass', '-File', `${$.plugin.root}\\scripts\\queue.ps1`],
+      { stdin: ascii(JSON.stringify({ chat: chat.title })), timeoutMs: 600_000 },
+    )
+    const text = exitCode === 0 && stdout.trim() ? (JSON.parse(stdout.trim()) as unknown) : ''
+    if (typeof text !== 'string' || !text.trim()) return
+    if (chat.sid === (await $.session.id())) {
+      quietly($.prompt.submit({ text: text.slice(0, 4000), asUser: true }))
+    } else {
+      await change<string[]>($, QUEUE + chat.sid, [], list => [...list, text.slice(0, 4000)].slice(-20))
+    }
+    await $.ui.toast(`Queued for ${chat.title}. It goes in when the chat is free.`)
+  } catch (err) {
+    await $.ui.toast(`Couldn't queue that: ${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
+// Messages other chats queued for this one: take them out of the store and send them in order,
+// each starting when the one before it has finished.
+async function drainQueue($: EngineInterface) {
+  const key = QUEUE + (await $.session.id())
+  const waiting = (await $.store.get(key)) as string[] | undefined
+  if (!Array.isArray(waiting) || waiting.length === 0) return
+  let taken: string[] = []
+  for (let i = 0; i < 5 && taken.length === 0; i++) {
+    const held = (await $.store.get(key, { isVersioned: true })) as { value: unknown; version: number }
+    const list = Array.isArray(held.value) ? (held.value as string[]) : []
+    if (list.length === 0) return
+    if ((await $.store.set(key, [] as never, { ifVersion: held.version })).isSet) taken = list
+  }
+  quietly(
+    (async () => {
+      for (const text of taken) await $.prompt.submit({ text, asUser: true })
+    })(),
+  )
+}
+
 // This session's crew, written where every other chat on this computer can read it.
 async function publish($: EngineInterface) {
   const sid = await $.session.id()
@@ -329,6 +601,7 @@ async function publish($: EngineInterface) {
     sid,
     title: (await read($, title)) || 'New chat',
     updatedAt: await $.clock.now(),
+    surface: inTerminal.has(sid) ? 'terminal' : 'desktop',
     agents: (await read($, agents)).slice(-12),
   }
   await $.store.set(KEY + sid, crew)
@@ -342,9 +615,9 @@ async function gather($: EngineInterface) {
   const sid = await $.session.id()
   const now = await $.clock.now()
   const list: Crew[] = []
-  for (const key of await $.store.keys()) {
-    if (!key.startsWith(KEY) || key === KEY + sid) continue
-    const crew = (await $.store.get(key)) as Crew | undefined
+  const keys = (await $.store.keys()).filter(k => k.startsWith(KEY) && k !== KEY + sid)
+  const crews = await Promise.all(keys.map(async key => [key, (await $.store.get(key)) as Crew | undefined] as const))
+  for (const [key, crew] of crews) {
     if (!crew || typeof crew.updatedAt !== 'number') continue
     if (now - crew.updatedAt > 86_400_000) {
       await $.store.delete(key)
@@ -365,7 +638,10 @@ async function gather($: EngineInterface) {
   await update($, others, () => list)
   await loadHistory($)
   await loadMuted($)
+  await loadAsk($)
+  await loadAwake($)
   await useSharedLimits($)
+  await drainQueue($)
   if (hasNew && isPrimed) quietly(openPane($))
   isPrimed = true
 }
@@ -388,7 +664,8 @@ async function loadHistory($: EngineInterface) {
   hiddenIds = new Set(((await $.store.get(HIDDEN)) as string[] | undefined) ?? [])
   const visible = items.filter(x => !hiddenIds.has(x.id))
   const current = await read($, history)
-  if (JSON.stringify(current) !== JSON.stringify(visible)) await update($, history, () => visible)
+  const isSame = current.length === visible.length && current.every((x, i) => x.id === visible[i]!.id)
+  if (!isSame) await update($, history, () => visible)
 }
 
 async function remember($: EngineInterface, a: Agent) {
@@ -462,6 +739,7 @@ export const register: Register = on => {
 
     // A resumed chat keeps the title it had.
     const sid = await $.session.id()
+    plans.delete(sid)
     if (e.surface === 'terminal') inTerminal.add(sid)
     else inTerminal.delete(sid)
     const saved = (await $.store.get(KEY + sid)) as Crew | undefined
@@ -487,6 +765,7 @@ export const register: Register = on => {
           if (isBusy || isCounting || beat % 15 === 0) await update($, clockNow, () => now)
           if (beat % 2 === 0) await gather($)
           if (beat % 15 === 0) await publish($)
+          if (beat % 15 === 0) await keepSaying($)
         } catch {
           // Try again next second.
         }
@@ -495,6 +774,8 @@ export const register: Register = on => {
 
     try {
       await loadMuted($)
+      await loadAsk($)
+      await loadAwake($)
       await loadHistory($)
       await refreshMeters($)
       await publish($)
@@ -511,10 +792,18 @@ export const register: Register = on => {
     ticks.get(sid)?.cancel()
     ticks.delete(sid)
     await $.store.delete(KEY + sid)
+    // A chat that ends can't keep the computer awake any more.
+    const held = (await $.store.get(AWAKE_KEY)) as AwakeHold | undefined
+    if (held?.owner === sid) {
+      await $.store.delete(AWAKE_KEY)
+      quietly(stopHolding($, sid, 'stop'))
+    }
     return next(e)
   }).catch(($, e, next) => next(e))
 
   on('prompt.submit', async ($, e, next) => {
+    // A new request starts a new plan.
+    plans.delete(await $.session.id())
     // The first thing asked names the chat in other chats' panes.
     const first = e.text.split('\n').find(l => l.trim())?.trim() ?? ''
     const current = await read($, title)
@@ -535,6 +824,13 @@ export const register: Register = on => {
     await openPane($)
     return {}
   })
+
+  on('classic.PermissionRequest', async ($, e, next) => {
+    const said = await askPerson($, e.tool_name, e.tool_input)
+    if (said === 'allow') return { decision: { behavior: 'allow' as const } }
+    if (said === 'deny') return { decision: { behavior: 'deny' as const, message: DENIED, interrupt: true as const } }
+    return next(e)
+  }).catch(($, e, next) => next(e))
 
   on('session.measure', async ($, e, next) => {
     if (e.changed.includes('rateLimits')) await publishLimits($, e.rateLimits)
@@ -611,6 +907,10 @@ export const register: Register = on => {
         role: nextRole(a.type, a.role, e.tool),
       }))
     } else {
+      // Keep this chat's plan list, so a finished reply can say whether the work is.
+      const sid = await $.session.id()
+      const plan = applyPlan(plans.get(sid) ?? [], e.tool, e as unknown as Record<string, unknown>)
+      if (plan) plans.set(sid, plan)
       // This chat's crab changes clothes as the work changes.
       const role = toolRole(e.tool)
       if (role && (await read($, doing)).role !== role) await update($, doing, () => ({ role, busy: true }))
@@ -644,7 +944,8 @@ export const register: Register = on => {
     if (e.props.hasSurvey) return below
 
     const now = (await read($, clockNow)) || (await $.clock.now())
-    const list = gauges(await read($, meters), now)
+    const meterNow = await read($, meters)
+    const list = gauges(meterNow, now)
     const mine = (await read($, agents)).filter(a => a.status === 'running')
     const all = [...mine, ...(await read($, others)).flatMap(c => c.agents.filter(a => a.status === 'running'))]
     const running = all.length
@@ -652,8 +953,10 @@ export const register: Register = on => {
     const table = $.ui.resolve(e)
     const { Box, Text, Button } = table
     const Svg = e.surface !== 'terminal' && 'Svg' in table ? table.Svg : undefined
-    const contextColor = heat((await read($, meters)).context ?? 0)
+    const contextColor = heat(meterNow.context ?? 0)
     const isMuted = await read($, muted)
+    const isAwake = await read($, awake)
+    const isAsking = await read($, askAway)
     const miniRole = chat.busy || !all[0] ? chat.role : roleOf(all[0])
     // Dressed for this chat's work, or else for the first agent's.
     const mini = crab(miniRole, 'running', 2)
@@ -693,8 +996,17 @@ export const register: Register = on => {
             <Button key="compact-chat" plain onPress={() => compactChat($)}>
               <Text color={contextColor}>⇣ Compact</Text>
             </Button>
+            <Button key="queue-chat" plain onPress={() => quietly(queueFor($, { sid: 'self', title: '' }))}>
+              <Text color={CLAY}>＋ Queue</Text>
+            </Button>
             <Button key="sound-toggle" plain onPress={() => toggleSound($)}>
               <Text color={isMuted ? MUTED : CLAY}>{isMuted ? '🔕 Muted' : '🔔 Sound'}</Text>
+            </Button>
+            <Button key="ask-toggle" plain onPress={() => toggleAsk($)}>
+              <Text color={isAsking ? CLAY : MUTED}>{isAsking ? '🪟 Pop-ups on' : '🪟 Pop-ups off'}</Text>
+            </Button>
+            <Button key="insomnia-toggle" plain onPress={() => toggleAwake($)}>
+              <Text color={isAwake ? CLAY : MUTED}>{isAwake ? '☕ Insomnia on' : '💤 Insomnia off'}</Text>
             </Button>
           </Box>
         </Box>
@@ -707,7 +1019,7 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const now = (await read($, clockNow)) || (await $.clock.now())
-    const window = (await $.session.usage()).context.window || 200_000
+    const window = windows.get(await $.session.id()) ?? ((await $.session.usage()).context.window || 200_000)
     const table = $.ui.resolve(e)
     const { Box, Text } = table
     const Svg = e.surface !== 'terminal' && 'Svg' in table ? table.Svg : undefined
@@ -793,15 +1105,26 @@ export const register: Register = on => {
         .reverse()
       const isIdle = running.length === 0 && fresh.length === 0
 
+      // Press the name to open the window this chat runs in; the + queues a message for it.
+      const ref: ChatRef = isSelf ? { sid: 'self', title: c.title } : { sid: c.sid, title: c.title, surface: c.surface }
+      const tag = isSelf ? 'self' : c.sid
+
       return (
         <Box key={c.sid} flexDirection="column" gap={isIdle ? 0 : 1}>
           {statusRow(
-            <Text bold={!isIdle} dimColor={isIdle} wrap="truncate">
-              {`${c.title}${isSelf ? '  · this chat' : ''}`}
-            </Text>,
-            <Text color={running.length ? CLAY : MUTED}>
-              {running.length ? `${running.length} working` : isIdle ? 'idle' : 'resting'}
-            </Text>,
+            <Button key={`open-${tag}`} plain onPress={() => quietly(openChat($, ref))}>
+              <Text bold={!isIdle} dimColor={isIdle} wrap="truncate">
+                {`${c.title}${isSelf ? '  · this chat' : ''}`}
+              </Text>
+            </Button>,
+            <Box flexDirection="row" gap={1}>
+              <Text color={running.length ? CLAY : MUTED}>
+                {running.length ? `${running.length} working` : isIdle ? 'idle' : 'resting'}
+              </Text>
+              <Button key={`queue-${tag}`} plain onPress={() => quietly(queueFor($, ref))}>
+                <Text color={CLAY}>＋</Text>
+              </Button>
+            </Box>,
           )}
           {running.map(card)}
           {fresh.map(card)}

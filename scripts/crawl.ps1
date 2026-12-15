@@ -1,10 +1,12 @@
 # A little crab that crawls in from the right edge of the screen, says what just
 # finished, and crawls back out. Reads JSON on stdin:
-# { "chat": "...", "text": "...", "outcome": "done" | "asks" | "failed", "ring": true, "frames": [ [[x,y,"#rrggbb"],...], [...] ] }.
+# { "chat": "...", "text": "...", "outcome": "done" | "working" | "asks" | "failed", "ring": true, "frames": [ [[x,y,"#rrggbb"],...], [...] ] }.
 # With "ring" it plays the finish bell as the words appear, and prints "rang".
-# It never takes the keyboard; click it to send it away.
+# It never takes the keyboard. Click the crab to send it away, the words to open the chat
+# (prints "open"), or the + to queue a message for the chat (prints "queue"). It stays while the mouse is on it.
 
 $ErrorActionPreference = 'Stop'
+[Console]::InputEncoding = [System.Text.Encoding]::UTF8
 $data = [Console]::In.ReadToEnd() | ConvertFrom-Json
 
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
@@ -28,19 +30,23 @@ for ($i = 0; $i -lt 4; $i++) {
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent" Topmost="True"
-        ShowInTaskbar="False" ShowActivated="False" Width="420" Height="92" Cursor="Hand">
-  <StackPanel x:Name="Walker" Orientation="Horizontal" VerticalAlignment="Bottom">
+        ShowInTaskbar="False" ShowActivated="False" Width="440" Height="92" Cursor="Hand">
+  <!-- Pinned to the right edge, so the words end the same distance from the screen however short they are. -->
+  <StackPanel x:Name="Walker" Orientation="Horizontal" VerticalAlignment="Bottom" HorizontalAlignment="Right" Margin="0,0,14,0">
     <Canvas x:Name="Crab" Width="96" Height="64" VerticalAlignment="Bottom" SnapsToDevicePixels="True"/>
     <Border x:Name="Bubble" Margin="6,0,0,14" MaxWidth="312" Padding="12,8" CornerRadius="10" VerticalAlignment="Bottom"
-            Background="#FFF6EE" BorderBrush="#D97757" BorderThickness="2" Visibility="Hidden">
+            Background="#FFF6EE" BorderBrush="#D97757" BorderThickness="2" Visibility="Hidden" Cursor="Hand">
       <StackPanel>
         <StackPanel Orientation="Horizontal">
           <Grid Width="14" Height="14" Margin="0,0,5,0">
             <Ellipse x:Name="Dot"/>
             <Path x:Name="Mark" Stroke="White" StrokeThickness="1.8" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
           </Grid>
-          <TextBlock x:Name="Chat" FontFamily="Segoe UI" FontSize="12" FontWeight="SemiBold" MaxWidth="265"
+          <TextBlock x:Name="Chat" FontFamily="Segoe UI" FontSize="12" FontWeight="SemiBold" MaxWidth="235"
                      TextTrimming="CharacterEllipsis"/>
+          <Button x:Name="Queue" Content="+" ToolTip="Queue a message for this chat" Width="20" Height="20" Margin="8,-2,0,0"
+                  Padding="0" Cursor="Hand" Background="#FFFFFF" Foreground="#A8543A" BorderBrush="#D97757"
+                  BorderThickness="1.5" FontFamily="Segoe UI" FontSize="14" FontWeight="Bold"/>
         </StackPanel>
         <TextBlock x:Name="Words" FontFamily="Segoe UI" FontSize="13" Foreground="#2B1D18" TextWrapping="Wrap"
                    MaxHeight="36" TextTrimming="CharacterEllipsis"/>
@@ -53,6 +59,7 @@ $window = [System.Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNod
 $canvas = $window.FindName('Crab')
 $bubble = $window.FindName('Bubble')
 $look = switch ([string]$data.outcome) {
+  'working' { @{ label = 'In progress'; color = '#3E66C2'; mark = 'M 4,7 L 4,7.1 M 7,7 L 7,7.1 M 10,7 L 10,7.1' } }
   'asks' { @{ label = 'Needs you'; color = '#B97A14'; mark = 'M 7,3 L 7,8 M 7,11 L 7,11.1' } }
   'failed' { @{ label = 'Stopped'; color = '#C4473C'; mark = 'M 4,4 L 10,10 M 10,4 L 4,10' } }
   default { @{ label = 'Done'; color = '#2F7D55'; mark = 'M 3.5,7.5 L 6,10 L 10.5,4.5' } }
@@ -65,14 +72,22 @@ $window.FindName('Chat').Text = $look.label + ' - ' + [string]$data.chat
 $window.FindName('Words').Text = [string]$data.text
 [System.Windows.Media.RenderOptions]::SetEdgeMode($canvas, 'Aliased')
 
+# One frozen brush per color, shared by every pixel of that color.
 $converter = New-Object System.Windows.Media.BrushConverter
+$brushes = @{}
 $frames = foreach ($pixels in $data.frames) {
   $layer = New-Object System.Windows.Controls.Canvas
   foreach ($p in $pixels) {
     $r = New-Object System.Windows.Shapes.Rectangle
     $r.Width = 4
     $r.Height = 4
-    $r.Fill = $converter.ConvertFromString([string]$p[2])
+    $color = [string]$p[2]
+    if (-not $brushes.ContainsKey($color)) {
+      $b = $converter.ConvertFromString($color)
+      $b.Freeze()
+      $brushes[$color] = $b
+    }
+    $r.Fill = $brushes[$color]
     [System.Windows.Controls.Canvas]::SetLeft($r, 4 * $p[0])
     [System.Windows.Controls.Canvas]::SetTop($r, 4 * $p[1])
     [void]$layer.Children.Add($r)
@@ -105,10 +120,15 @@ $window.Add_SourceInitialized({
   $style = [Crab.Win]::GetWindowLong($h, -20)
   [void][Crab.Win]::SetWindowLong($h, -20, ($style -bor 0x08000000 -bor 0x80))
 })
+$script:action = ''
+# The words open the chat; the + asks to queue something; the crab, or anywhere else, just sends it away.
+$bubble.Add_MouseLeftButtonUp({ $script:action = 'open'; $_.Handled = $true; $window.Close() })
+$window.FindName('Queue').Add_Click({ $script:action = 'queue'; $window.Close() })
 $window.Add_MouseLeftButtonUp({ $window.Close() })
 
 $script:phase = 'in'
 $script:ticks = 0
+$script:flip = $false
 $timer = New-Object System.Windows.Threading.DispatcherTimer
 $timer.Interval = [TimeSpan]::FromMilliseconds(30)
 $timer.Add_Tick({
@@ -117,8 +137,11 @@ $timer.Add_Tick({
   # Legs swap as it walks; while it talks the props keep busy, more slowly.
   $beat = if ($isWalking) { 5 } else { 12 }
   $second = ([math]::Floor($script:ticks / $beat) % 2) -eq 1
-  $frames[0].Visibility = if ($second) { 'Hidden' } else { 'Visible' }
-  $frames[1].Visibility = if ($second) { 'Visible' } else { 'Hidden' }
+  if ($second -ne $script:flip) {
+    $script:flip = $second
+    $frames[0].Visibility = if ($second) { 'Hidden' } else { 'Visible' }
+    $frames[1].Visibility = if ($second) { 'Visible' } else { 'Hidden' }
+  }
 
   if ($script:phase -eq 'in') {
     $walker.X = [math]::Max(0, $walker.X - 9)
@@ -136,7 +159,7 @@ $timer.Add_Tick({
   } elseif ($script:phase -eq 'talk') {
     # Setting CRAB_SHOT saves a picture of the crab, for checking the drawing.
     if ($env:CRAB_SHOT -and $script:ticks -eq 5) {
-      $shot = New-Object System.Windows.Media.Imaging.RenderTargetBitmap(420, 92, 96, 96, [System.Windows.Media.PixelFormats]::Pbgra32)
+      $shot = New-Object System.Windows.Media.Imaging.RenderTargetBitmap(440, 92, 96, 96, [System.Windows.Media.PixelFormats]::Pbgra32)
       $shot.Render($window.Content)
       $png = New-Object System.Windows.Media.Imaging.PngBitmapEncoder
       $png.Frames.Add([System.Windows.Media.Imaging.BitmapFrame]::Create($shot))
@@ -144,7 +167,8 @@ $timer.Add_Tick({
       $png.Save($file)
       $file.Close()
     }
-    if ($script:ticks -ge 230) {
+    # Resting the mouse on the words keeps them there.
+    if ($script:ticks -ge 230 -and -not $bubble.IsMouseOver) {
       $script:phase = 'out'
       $bubble.Visibility = 'Hidden'
     }
@@ -157,3 +181,4 @@ $timer.Start()
 [void]$window.ShowDialog()
 $timer.Stop()
 if ($held) { $held.ReleaseMutex() }
+if ($script:action) { [Console]::Out.WriteLine($script:action) }

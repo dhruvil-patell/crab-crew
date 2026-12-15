@@ -22,6 +22,8 @@ export type Crew = {
   sid: string
   title: string
   updatedAt: number
+  /** Where the chat runs, so pressing it can open the right window. */
+  surface?: 'terminal' | 'desktop'
   agents: Agent[]
 }
 
@@ -36,6 +38,9 @@ export type SharedLimits = {
 
 /** A finished agent kept in the shared history, with the chat it ran in. */
 export type HistoryItem = Agent & { chat: string }
+
+/** Who is keeping the computer awake for every chat, and when they last said so. */
+export type AwakeHold = { owner: string; at: number }
 
 export type Meters = {
   context: number | null
@@ -58,6 +63,8 @@ declare module 'claude-code' {
       now: number
       showAll: boolean
       muted: boolean
+      awake: boolean
+      askAway: boolean
       doing: { role: Role; busy: boolean }
     }
   }

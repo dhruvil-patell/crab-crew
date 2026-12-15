@@ -2,6 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
 import { nextRole, roleOf, termCrab } from './art'
+import { applyPlan, leftInPlan, signalsMore } from './progress'
 
 const NOW = 1_800_000_000_000
 
@@ -19,9 +20,30 @@ const PANE = {
   },
 } as const
 
-function engine(on: On, opened: string[], seed: Record<string, unknown> = {}, hasLimits = true) {
+type Backing = Map<string, { value: unknown; version: number }>
+
+// A store the test can look into: versioned, like the engine's.
+function memoryStore(on: On, entries: Record<string, unknown>, map: Backing) {
+  for (const [key, value] of Object.entries(entries)) map.set(key, { value, version: 1 })
+  on('store.get', (_, e) => {
+    const held = map.get((e as { key: string }).key)
+    return { value: held?.value, version: held?.version ?? 0 } as never
+  })
+  on('store.set', (_, e) => {
+    const { key, value, ifVersion } = e as { key: string; value: unknown; ifVersion?: number }
+    const held = map.get(key)
+    if (ifVersion !== undefined && ifVersion !== (held?.version ?? 0)) return { value: { isSet: false, version: held?.version ?? 0 } } as never
+    const version = (held?.version ?? 0) + 1
+    map.set(key, { value, version })
+    return { value: { isSet: true, version } } as never
+  })
+  on('store.delete', (_, e) => (map.delete((e as { key: string }).key), { value: { isDeleted: true } }) as never)
+  on('store.keys', () => ({ value: [...map.keys()] }) as never)
+}
+
+function engine(on: On, opened: string[], seed: Record<string, unknown> = {}, hasLimits = true, backing?: Backing) {
   const clock = mock.clock(on, { now: NOW })
-  mock.store(on, {
+  ;(backing ? (o: On, entries: Record<string, unknown>) => memoryStore(o, entries, backing) : mock.store)(on, {
     ...seed,
     'crew:other': {
       sid: 'other',
@@ -449,3 +471,310 @@ test('the done message comes from the reply itself, with no model call, and says
   expect(asked).toBe(0)
 })
 
+test('a plan list says whether the work is finished', () => {
+  let plan = applyPlan([], 'mcp__ccd_turn__update_plan', { items: [{ status: 'in_progress' }, { status: 'pending' }, { status: 'pending' }] })!
+  expect(leftInPlan(plan)).toEqual({ done: 0, total: 3 })
+  plan = applyPlan(plan, 'mcp__ccd_turn__update_plan', { advance: true })!
+  expect(plan).toEqual(['completed', 'in_progress', 'pending'])
+  plan = applyPlan(plan, 'mcp__ccd_turn__update_plan', { advance: true })!
+  // The last step is checked off as the reply ends, so it doesn't count as work left.
+  expect(plan).toEqual(['completed', 'completed', 'in_progress'])
+  expect(leftInPlan(plan)).toBeUndefined()
+  expect(applyPlan(plan, 'mcp__ccd_turn__update_plan', { done: [3] })).toEqual(['completed', 'completed', 'completed'])
+  expect(leftInPlan(applyPlan([], 'TodoWrite', { todos: [{ status: 'completed' }, { status: 'pending' }] })!)).toEqual({ done: 1, total: 2 })
+  expect(applyPlan(plan, 'Edit', {})).toBeUndefined()
+})
+
+test('wording only counts when it clearly says more is left', () => {
+  expect(signalsMore('Done with step 2 of 5. Next I will wire it in.')).toBe(true)
+  expect(signalsMore('I fixed two of them. There are still to do: the tests.')).toBe(true)
+  expect(signalsMore('Nothing is committed yet. Your public repository still has the old bell.')).toBe(false)
+  expect(signalsMore("It's all on GitHub. Next steps are up to you.")).toBe(false)
+})
+
+test('the crab only gets a check when everything is finished', async ($, on) => {
+  const clock = engine(on, [])
+  const sent: { outcome: string; text: string }[] = []
+  on('process.run', (_, e) => {
+    const stdin = (e as unknown as { init?: { stdin?: string }; stdin?: string }).init?.stdin ?? (e as unknown as { stdin?: string }).stdin
+    if (stdin) sent.push(JSON.parse(stdin))
+    return { value: { exitCode: 0, stdout: 'rang', stderr: '' } } as never
+  })
+  on('tool.call', () => ({ result: 'ok' }) as never)
+  on('prompt.submit', (_, e) => e as never)
+  on('turn.complete', () => ({ text: '' }) as never)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const finish = async (answer: string) => {
+    await $.turn.complete({ answer, durationMs: 1, isAborted: false } as never)
+    await clock.advance(100)
+  }
+  const plan = (...status: string[]) =>
+    $.tool.call({ tool: 'TodoWrite', todos: status.map(s => ({ content: 'x', status: s })), tool_use_id: 't' } as never)
+
+  await plan('completed', 'pending', 'pending')
+  await finish('Fixed the first part.')
+  await plan('completed', 'completed', 'in_progress')
+  await finish('All fixed. Should I push it?')
+  await $.prompt.submit({ text: 'new job' } as never)
+  await finish('Fixed it.')
+  await $.agent.spawn({ prompt: 'x', description: 'Long job', subagentType: 'general-purpose', tool_use_id: 'a', parentModel: 'claude-opus-5-5' } as never)
+  await finish('Started a long job.')
+
+  expect(sent.map(x => [x.outcome, x.text])).toEqual([
+    ['working', '1 of 3 steps done · Fixed the first part'],
+    ['done', 'Needs you: Should I push it?'],
+    ['done', 'Fixed it'],
+    ['working', '1 agent still working · Started a long job'],
+  ])
+})
+
+test('the Insomnia button keeps the computer awake until pressed again, in every chat', async ($, on) => {
+  const clock = engine(on, [])
+  const runs: string[] = []
+  on('process.run', (_, e) => {
+    const cmd = (e as unknown as { argv: string[] }).argv.join(' ')
+    runs.push(/awake\.ps1/.test(cmd) ? 'hold' : /\.stop/.test(cmd) ? (/New-Item/.test(cmd) ? 'stop' : 'clear') : 'other')
+    // The helper keeps running until told to stop.
+    return /awake\.ps1/.test(cmd) ? new Promise(() => {}) : ({ value: { exitCode: 0, stdout: '', stderr: '' } } as never)
+  })
+  on('turn.complete', () => ({ text: '' }) as never)
+  await $.session.start({ cwd: 'C:/work', surface: 'desktop', isInteractive: true })
+  const band = await $.ui.mount({ plugin: 'crab-crew', component: 'AbovePrompt', surface: 'desktop', props: {} } as never)
+  expect((await band.find({ type: 'Text', text: /Insomnia/ }))?.text).toBe('💤 Insomnia off')
+
+  await band.press({ key: 'insomnia-toggle' })
+  await clock.advance(100)
+  expect((await band.find({ type: 'Text', text: /Insomnia/ }))?.text).toBe('☕ Insomnia on')
+  expect(runs).toContain('hold')
+
+  await band.press({ key: 'insomnia-toggle' })
+  await clock.advance(100)
+  expect((await band.find({ type: 'Text', text: /Insomnia/ }))?.text).toBe('💤 Insomnia off')
+  expect(runs).toContain('stop')
+  await band.unmount()
+})
+
+
+test('away from Claude, a permission ask pops up with two buttons; deny stops and waits for you', async ($, on) => {
+  engine(on, [])
+  let front = 'chrome'
+  let button = 'allow'
+  const popups: string[] = []
+  on('process.run', (_, e) => {
+    const { argv, init } = e as unknown as { argv: string[]; init?: { stdin?: string } }
+    const cmd = argv.join(' ')
+    if (/ask\.ps1/.test(cmd)) popups.push(init?.stdin ?? (e as unknown as { stdin?: string }).stdin ?? '')
+    const stdout = /GetForegroundWindow/.test(cmd) ? front : /ask\.ps1/.test(cmd) ? `${button}\r\n` : ''
+    return { value: { exitCode: 0, stdout, stderr: '' } } as never
+  })
+  on('classic.PermissionRequest', () => ({ value: {} }) as never) // the normal dialog: no answer
+  await $.session.start({ cwd: 'C:/work/Project Fire', surface: 'desktop', isInteractive: true })
+  const ask = () => $.classic.PermissionRequest({ tool_name: 'Bash', tool_input: { command: 'rm -rf build' } } as never) as Promise<{ decision?: { behavior: string; interrupt?: boolean; message?: string } } | undefined>
+
+  const yes = await ask()
+  expect(yes?.decision?.behavior).toBe('allow')
+  expect(popups).toHaveLength(1)
+  expect(popups[0]).toContain('"tool":"Bash"')
+  expect(popups[0]).toContain('rm -rf build')
+
+  button = 'deny'
+  const no = await ask()
+  expect(no?.decision?.behavior).toBe('deny')
+  expect(no?.decision?.interrupt).toBe(true)
+  expect(no?.decision?.message).toMatch(/wait for them to come back/)
+
+  // Looking at Claude: the normal dialog asks, no pop-up.
+  front = 'claude'
+  expect((await ask())?.decision).toBeUndefined()
+  expect(popups).toHaveLength(2)
+
+  // Switched off with the button: no pop-up even when away.
+  front = 'chrome'
+  const band = await $.ui.mount({ plugin: 'crab-crew', component: 'AbovePrompt', surface: 'desktop', props: {} } as never)
+  expect((await band.find({ type: 'Text', text: /Pop-up/ }))?.text).toBe('🪟 Pop-ups on')
+  await band.press({ key: 'ask-toggle' })
+  expect((await band.find({ type: 'Text', text: /Pop-up/ }))?.text).toBe('🪟 Pop-ups off')
+  expect((await ask())?.decision).toBeUndefined()
+  expect(popups).toHaveLength(2)
+  await band.unmount()
+})
+
+test('a pop-up nobody presses leaves the question to the normal dialog', async ($, on) => {
+  engine(on, [])
+  on('process.run', (_, e) => {
+    const cmd = (e as unknown as { argv: string[] }).argv.join(' ')
+    const stdout = /GetForegroundWindow/.test(cmd) ? 'chrome' : ''
+    return { value: { exitCode: 0, stdout, stderr: '' } } as never
+  })
+  on('classic.PermissionRequest', () => ({ value: {} }) as never)
+  await $.session.start({ cwd: 'C:/work', surface: 'desktop', isInteractive: true })
+  const out = (await $.classic.PermissionRequest({ tool_name: 'Edit', tool_input: { file_path: 'a.md' } } as never)) as { decision?: unknown } | undefined
+  expect(out?.decision).toBeUndefined()
+})
+
+// Process calls in these tests: what ran, and what each helper script says back.
+function helpers(on: On, say: { front?: string; queue?: string; crawl?: string } = {}) {
+  const ran = { focus: [] as string[][], queue: 0, crawl: 0 }
+  on('process.run', (_, e) => {
+    const argv = (e as unknown as { argv: string[] }).argv
+    const cmd = argv.join(' ')
+    let stdout = ''
+    if (/focus\.ps1/.test(cmd)) ran.focus.push(argv.slice(argv.indexOf('-File') + 2))
+    else if (/queue\.ps1/.test(cmd)) (ran.queue++, (stdout = say.queue ?? ''))
+    else if (/crawl\.ps1/.test(cmd)) (ran.crawl++, (stdout = say.crawl ?? ''))
+    else if (/GetForegroundWindow/.test(cmd)) stdout = say.front ?? 'chrome'
+    return { value: { exitCode: 0, stdout, stderr: '' } } as never
+  })
+  return ran
+}
+
+test('pressing a chat opens the window it runs in: the Claude app, or its terminal', async ($, on) => {
+  engine(on, [], {
+    'crew:term': {
+      sid: 'term', title: 'Build server', surface: 'terminal', updatedAt: NOW,
+      agents: [{ id: 't1', title: 'Compiling', type: 'general-purpose', model: 'sonnet-5-5', status: 'running', tools: 1, lastTool: 'Bash', contextTokens: 1000, startedAt: NOW - 5000, endedAt: 0 }],
+    },
+  })
+  const ran = helpers(on)
+  await $.session.start({ cwd: 'C:/work/Project Fire', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+
+  await ui.press({ key: 'open-other' })
+  await ui.press({ key: 'open-term' })
+  await ui.press({ key: 'open-self' })
+  expect(ran.focus).toEqual([
+    ['desktop', 'Lab report'],
+    ['terminal', 'Build server'],
+    ['desktop', 'Project Fire'],
+  ])
+  await ui.unmount()
+})
+
+test('a terminal chat opens its own terminal when its name is pressed', async ($, on) => {
+  engine(on, [])
+  const ran = helpers(on)
+  await $.session.start({ cwd: 'C:/work/Notes', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'open-self' })
+  expect(ran.focus).toEqual([['terminal', 'Notes']])
+  await ui.unmount()
+})
+
+test('the + queues a message: this chat sends it to wait its turn, another chat gets it through the store', async ($, on) => {
+  const store: Backing = new Map()
+  engine(on, [], {}, true, store)
+  const sent: string[] = []
+  on('prompt.submit', (_, e) => (sent.push((e as { text: string }).text), { text: (e as { text: string }).text }) as never)
+  const ran = helpers(on, { queue: '"Run the tests next \\u2014 then push"\r\n' })
+  on('ui.toast', () => ({ value: undefined }) as never)
+  await $.session.start({ cwd: 'C:/work/Project Fire', surface: 'desktop', isInteractive: true })
+
+  const band = await $.ui.mount({ plugin: 'crab-crew', component: 'AbovePrompt', surface: 'desktop', props: {} } as never)
+  await band.press({ key: 'queue-chat' })
+  expect(ran.queue).toBe(1)
+  expect(sent).toEqual(['Run the tests next — then push'])
+  await band.unmount()
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'queue-other' })
+  expect(ran.queue).toBe(2)
+  expect(store.get('queue:other')?.value).toEqual(['Run the tests next — then push'])
+  expect(sent).toHaveLength(1) // not sent from here: the other chat sends its own
+  await ui.unmount()
+})
+
+test('an empty or cancelled queue box sends nothing', async ($, on) => {
+  engine(on, [])
+  const sent: string[] = []
+  on('prompt.submit', (_, e) => (sent.push((e as { text: string }).text), { text: (e as { text: string }).text }) as never)
+  const ran = helpers(on, { queue: '' })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const band = await $.ui.mount({ plugin: 'crab-crew', component: 'AbovePrompt', surface: 'desktop', props: {} } as never)
+  await band.press({ key: 'queue-chat' })
+  expect(ran.queue).toBe(1)
+  expect(sent).toHaveLength(0)
+  await band.unmount()
+})
+
+test('messages another chat queued for this one are sent in order, once', async ($, on) => {
+  const store: Backing = new Map()
+  const clock = engine(on, [], { 'queue:me': ['first thing', 'second thing'] }, true, store)
+  const sent: string[] = []
+  on('prompt.submit', (_, e) => (sent.push((e as { text: string }).text), { text: (e as { text: string }).text }) as never)
+  helpers(on)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.advance(5000)
+  expect(sent).toEqual(['first thing', 'second thing'])
+  expect(store.get('queue:me')?.value).toEqual([])
+  await clock.advance(5000)
+  expect(sent).toHaveLength(2)
+})
+
+test('clicking the screen crab\'s words opens the chat; its + queues a message', async ($, on) => {
+  const clock = engine(on, [], { 'pref:muted': true })
+  const sent: string[] = []
+  on('prompt.submit', (_, e) => (sent.push((e as { text: string }).text), { text: (e as { text: string }).text }) as never)
+  on('turn.complete', () => ({ text: '' }) as never)
+  on('ui.toast', () => ({ value: undefined }) as never)
+  let click = 'open'
+  const ran = { focus: 0, queue: 0 }
+  on('process.run', (_, e) => {
+    const cmd = (e as unknown as { argv: string[] }).argv.join(' ')
+    if (/focus\.ps1/.test(cmd)) ran.focus++
+    if (/queue\.ps1/.test(cmd)) ran.queue++
+    const stdout = /GetForegroundWindow/.test(cmd) ? 'chrome' : /crawl\.ps1/.test(cmd) ? `${click}\r\n` : /queue\.ps1/.test(cmd) ? '"and then deploy"' : ''
+    return { value: { exitCode: 0, stdout, stderr: '' } } as never
+  })
+  await $.session.start({ cwd: 'C:/work/Project Fire', surface: 'desktop', isInteractive: true })
+  const finish = async () => {
+    await $.turn.complete({ answer: 'I pushed it.', durationMs: 1, isAborted: false } as never)
+    await clock.advance(100)
+  }
+  await finish()
+  expect(ran).toEqual({ focus: 1, queue: 0 })
+  click = 'queue'
+  await finish()
+  expect(ran).toEqual({ focus: 1, queue: 1 })
+  expect(sent).toEqual(['and then deploy'])
+})
+
+test('the pop-ups switch turns off every pop-up: the permission ask and the screen crab; the bell still follows its own button', async ($, on) => {
+  const clock = engine(on, [], { 'pref:askpopup': false })
+  const ran = { crab: 0, ask: 0, bell: 0 }
+  on('process.run', (_, e) => {
+    const cmd = (e as unknown as { argv: string[] }).argv.join(' ')
+    if (/crawl\.ps1/.test(cmd)) ran.crab++
+    if (/ask\.ps1/.test(cmd)) ran.ask++
+    if (/SoundPlayer/.test(cmd)) ran.bell++
+    const stdout = /GetForegroundWindow/.test(cmd) ? 'chrome' : ''
+    return { value: { exitCode: 0, stdout, stderr: '' } } as never
+  })
+  on('classic.PermissionRequest', () => ({ value: {} }) as never)
+  on('turn.complete', () => ({ text: '' }) as never)
+  on('audio.play', () => ({ value: undefined }) as never)
+  await $.session.start({ cwd: 'C:/work', surface: 'desktop', isInteractive: true })
+
+  // Off, and away from Claude: no crab, no permission window, but the bell still rings.
+  await $.turn.complete({ answer: 'Done.', durationMs: 1, isAborted: false } as never)
+  await $.classic.PermissionRequest({ tool_name: 'Bash', tool_input: { command: 'ls' } } as never)
+  await clock.advance(200)
+  expect(ran).toEqual({ crab: 0, ask: 0, bell: 1 })
+
+  // Off and muted: nothing at all.
+  const band = await $.ui.mount({ plugin: 'crab-crew', component: 'AbovePrompt', surface: 'desktop', props: {} } as never)
+  await band.press({ key: 'sound-toggle' })
+  await clock.advance(200)
+  ran.bell = 0
+  await $.turn.complete({ answer: 'Done.', durationMs: 1, isAborted: false } as never)
+  await clock.advance(200)
+  expect(ran).toEqual({ crab: 0, ask: 0, bell: 0 })
+
+  // Switched back on: the crab and the permission window come back.
+  await band.press({ key: 'ask-toggle' })
+  await $.turn.complete({ answer: 'Done.', durationMs: 1, isAborted: false } as never)
+  await $.classic.PermissionRequest({ tool_name: 'Bash', tool_input: { command: 'ls' } } as never)
+  await clock.advance(200)
+  expect(ran.crab).toBe(1)
+  expect(ran.ask).toBe(1)
+  await band.unmount()
+})
