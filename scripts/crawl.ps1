@@ -3,7 +3,8 @@
 # { "chat": "...", "text": "...", "outcome": "done" | "working" | "asks" | "failed", "ring": true, "frames": [ [[x,y,"#rrggbb"],...], [...] ] }.
 # With "ring" it plays the finish bell as the words appear, and prints "rang".
 # It never takes the keyboard. Click the crab to send it away, the words to open the chat
-# (prints "open"), or the + to queue a message for the chat (prints "queue"). It stays while the mouse is on it.
+# (prints "open"), or the + to queue a message for the chat: the queue box opens right here, already
+# built while the crab was talking, and what is typed is printed as: text "<json>". It stays while the mouse is on it.
 
 $ErrorActionPreference = 'Stop'
 [Console]::InputEncoding = [System.Text.Encoding]::UTF8
@@ -14,7 +15,11 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -Name Win -Namespace Crab -MemberDefinition @'
 [DllImport("user32.dll")] public static extern int GetWindowLong(System.IntPtr h, int i);
 [DllImport("user32.dll")] public static extern int SetWindowLong(System.IntPtr h, int i, int v);
+[DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr h);
+[DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, int flags, System.UIntPtr extra);
 '@
+# The queue box lives in this same process, so it opens the instant the + is pressed.
+. (Join-Path $PSScriptRoot 'queuebox.ps1')
 
 # Crabs from chats that finish together sit one above another.
 $slot = 0
@@ -44,9 +49,28 @@ for ($i = 0; $i -lt 4; $i++) {
           </Grid>
           <TextBlock x:Name="Chat" FontFamily="Segoe UI" FontSize="12" FontWeight="SemiBold" MaxWidth="235"
                      TextTrimming="CharacterEllipsis"/>
-          <Button x:Name="Queue" Content="+" ToolTip="Queue a message for this chat" Width="20" Height="20" Margin="8,-2,0,0"
-                  Padding="0" Cursor="Hand" Background="#FFFFFF" Foreground="#A8543A" BorderBrush="#D97757"
-                  BorderThickness="1.5" FontFamily="Segoe UI" FontSize="14" FontWeight="Bold"/>
+          <Button x:Name="Queue" ToolTip="Queue a message for this chat" Width="22" Height="22" Margin="8,-3,0,0"
+                  Cursor="Hand" Focusable="False">
+            <Button.Template>
+              <ControlTemplate TargetType="Button">
+                <Grid>
+                  <Ellipse x:Name="Disc" Fill="#FBE3D8" Stroke="#D97757" StrokeThickness="1.2"/>
+                  <Path x:Name="Plus" Data="M 7,11 L 15,11 M 11,7 L 11,15" Stroke="#C4603F" StrokeThickness="1.9"
+                        StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                </Grid>
+                <ControlTemplate.Triggers>
+                  <Trigger Property="IsMouseOver" Value="True">
+                    <Setter TargetName="Disc" Property="Fill" Value="#D97757"/>
+                    <Setter TargetName="Plus" Property="Stroke" Value="#FFFFFF"/>
+                  </Trigger>
+                  <Trigger Property="IsPressed" Value="True">
+                    <Setter TargetName="Disc" Property="Fill" Value="#B94F31"/>
+                    <Setter TargetName="Plus" Property="Stroke" Value="#FFFFFF"/>
+                  </Trigger>
+                </ControlTemplate.Triggers>
+              </ControlTemplate>
+            </Button.Template>
+          </Button>
         </StackPanel>
         <TextBlock x:Name="Words" FontFamily="Segoe UI" FontSize="13" Foreground="#2B1D18" TextWrapping="Wrap"
                    MaxHeight="36" TextTrimming="CharacterEllipsis"/>
@@ -149,6 +173,10 @@ $timer.Add_Tick({
       $script:phase = 'talk'
       $script:ticks = 0
       $bubble.Visibility = 'Visible'
+      # Build the queue box now, while the crab talks, so the + has nothing left to wait for.
+      [void]$window.Dispatcher.BeginInvoke([System.Windows.Threading.DispatcherPriority]::ApplicationIdle, [Action]{
+        if (-not $script:qbWindow) { New-QueueBox ([string]$data.chat) }
+      })
       if ($data.ring) {
         # Play, not PlaySync: the crab keeps moving while the bell sounds.
         $script:bell = New-Object System.Media.SoundPlayer (Join-Path $PSScriptRoot '..\sounds\done.wav')
@@ -167,6 +195,12 @@ $timer.Add_Tick({
       $png.Save($file)
       $file.Close()
     }
+    # CRAB_QUEUE presses the + for itself after a moment, for testing.
+    if ($env:CRAB_QUEUE -and $script:ticks -eq 25) {
+      if ($env:CRAB_TIME) { [Console]::Error.WriteLine('click ' + [DateTime]::Now.ToString('ss.fff')) }
+      $script:action = 'queue'
+      $window.Close()
+    }
     # Resting the mouse on the words keeps them there.
     if ($script:ticks -ge 230 -and -not $bubble.IsMouseOver) {
       $script:phase = 'out'
@@ -181,4 +215,8 @@ $timer.Start()
 [void]$window.ShowDialog()
 $timer.Stop()
 if ($held) { $held.ReleaseMutex() }
-if ($script:action) { [Console]::Out.WriteLine($script:action) }
+if ($script:action -eq 'queue') {
+  if (-not $script:qbWindow) { New-QueueBox ([string]$data.chat) }
+  $typed = Show-QueueBox ([Crab.Win])
+  if ($typed) { [Console]::Out.WriteLine('text ' + (ConvertTo-AsciiJson $typed)) }
+} elseif ($script:action) { [Console]::Out.WriteLine($script:action) }

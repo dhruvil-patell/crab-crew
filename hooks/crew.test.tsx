@@ -732,10 +732,16 @@ test('clicking the screen crab\'s words opens the chat; its + queues a message',
   }
   await finish()
   expect(ran).toEqual({ focus: 1, queue: 0 })
+  // The old hand-back: a bare "queue" still falls back to the separate box.
   click = 'queue'
   await finish()
   expect(ran).toEqual({ focus: 1, queue: 1 })
   expect(sent).toEqual(['and then deploy'])
+  // The + now opens the box inside the crab's own process: the typed text comes back, and no second box starts.
+  click = 'text "run it \\u2014 then push"'
+  await finish()
+  expect(ran).toEqual({ focus: 1, queue: 1 })
+  expect(sent).toEqual(['and then deploy', 'run it — then push'])
 })
 
 test('the pop-ups switch turns off every pop-up: the permission ask and the screen crab; the bell still follows its own button', async ($, on) => {

@@ -399,6 +399,20 @@ export const bar = memo(function bar(fraction: number, color: string, width = 12
   }
 })
 
+/** Small round chips for the chat row: "open this chat" (a window with an arrow leaving it) and
+ *  "queue a message for it" (a plus). Soft clay disc, crisp strokes, sized to sit beside the name. */
+export const chatIcon = memo(function chatIcon(kind: 'open' | 'queue', lit = true) {
+  const ink = lit ? CLAY : MUTED
+  const glyph =
+    kind === 'open'
+      ? `<path d="M8.4 5.8H7a1.7 1.7 0 0 0-1.7 1.7V13A1.7 1.7 0 0 0 7 14.7h5.5a1.7 1.7 0 0 0 1.7-1.7v-1.4" fill="none" stroke="${ink}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M10 10l4.4-4.4M11.4 5.6h3v3" fill="none" stroke="${ink}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>`
+      : `<path d="M10 6.3v7.4M6.3 10h7.4" fill="none" stroke="${ink}" stroke-width="1.7" stroke-linecap="round"/>`
+  return {
+    source: `<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><circle cx="10" cy="10" r="9.25" fill="${ink}" opacity="0.13"/><circle cx="10" cy="10" r="9.25" fill="none" stroke="${ink}" stroke-width="0.9" opacity="0.4"/>${glyph}</svg>`,
+    width: 20,
+    height: 20,
+  }
+})
 
 // ---------- the terminal ----------
 

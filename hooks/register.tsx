@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren, SessionRateLimit, TurnUsage } from 'claude-code'
 
 import type { Agent, AwakeHold, Crew, HistoryItem, Meters, SharedLimits } from '../types'
-import { AMBER, CLAY, GREEN, MUTED, RED, bar, crab, doneFrames, nextRole, roleOf, sleepyCrab, termCrab, termSleepyCrab, roleLabel, tile, toolRole } from './art'
+import { AMBER, CLAY, GREEN, MUTED, RED, bar, chatIcon, crab, doneFrames, nextRole, roleOf, sleepyCrab, termCrab, termSleepyCrab, roleLabel, tile, toolRole } from './art'
 import type { Gauge, Outcome } from './art'
 import { applyPlan, leftInPlan, signalsMore } from './progress'
 import type { Step } from './progress'
@@ -438,7 +438,10 @@ async function announce($: EngineInterface, answer: string, isFailed: boolean) {
     hasRung = stdout.includes('rang')
     // A click on the crab's words opens this chat; its + queues a message for it.
     const self: ChatRef = { sid: 'self', title: chat }
+    // The + opens the queue box inside the crab's own process and hands back what was typed.
+    const typed = /^text (".*")\s*$/m.exec(stdout)?.[1]
     if (/^open$/m.test(stdout)) quietly(openChat($, self))
+    else if (typed) quietly(queueText($, self, JSON.parse(typed) as string))
     else if (/^queue$/m.test(stdout)) quietly(queueFor($, self))
     if (exitCode !== 0) throw new Error(stderr.trim().slice(0, 200) || `PowerShell exited with ${exitCode}`)
     note('shown')
@@ -562,7 +565,18 @@ async function queueFor($: EngineInterface, ref: ChatRef) {
       { stdin: ascii(JSON.stringify({ chat: chat.title })), timeoutMs: 600_000 },
     )
     const text = exitCode === 0 && stdout.trim() ? (JSON.parse(stdout.trim()) as unknown) : ''
-    if (typeof text !== 'string' || !text.trim()) return
+    if (typeof text !== 'string') return
+    await queueText($, chat, text)
+  } catch (err) {
+    await $.ui.toast(`Couldn't queue that: ${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
+// Holds a typed message for a chat: this chat sends it at once (it waits its turn), another picks it up from the store.
+async function queueText($: EngineInterface, ref: ChatRef, text: string) {
+  if (!text.trim()) return
+  try {
+    const chat = await resolveChat($, ref)
     if (chat.sid === (await $.session.id())) {
       quietly($.prompt.submit({ text: text.slice(0, 4000), asUser: true }))
     } else {
@@ -1098,6 +1112,9 @@ export const register: Register = on => {
       )
     }
 
+    const openIcon = chatIcon('open')
+    const queueIcon = chatIcon('queue')
+
     const group = (c: Crew, isSelf: boolean) => {
       const running = c.agents.filter(a => a.status === 'running')
       const fresh = c.agents
@@ -1113,16 +1130,27 @@ export const register: Register = on => {
         <Box key={c.sid} flexDirection="column" gap={isIdle ? 0 : 1}>
           {statusRow(
             <Button key={`open-${tag}`} plain onPress={() => quietly(openChat($, ref))}>
-              <Text bold={!isIdle} dimColor={isIdle} wrap="truncate">
-                {`${c.title}${isSelf ? '  · this chat' : ''}`}
-              </Text>
+              <Box flexDirection="row" alignItems="center" gap={1}>
+                {Svg ? (
+                  <Svg source={openIcon.source} alt="Open this chat" width={openIcon.width} height={openIcon.height} />
+                ) : (
+                  <Text color={isIdle ? MUTED : CLAY}>↗</Text>
+                )}
+                <Text bold={!isIdle} dimColor={isIdle} wrap="truncate">
+                  {`${c.title}${isSelf ? '  · this chat' : ''}`}
+                </Text>
+              </Box>
             </Button>,
             <Box flexDirection="row" gap={1}>
               <Text color={running.length ? CLAY : MUTED}>
                 {running.length ? `${running.length} working` : isIdle ? 'idle' : 'resting'}
               </Text>
               <Button key={`queue-${tag}`} plain onPress={() => quietly(queueFor($, ref))}>
-                <Text color={CLAY}>＋</Text>
+                {Svg ? (
+                  <Svg source={queueIcon.source} alt="Queue a message" width={queueIcon.width} height={queueIcon.height} />
+                ) : (
+                  <Text color={CLAY}>＋</Text>
+                )}
               </Button>
             </Box>,
           )}
