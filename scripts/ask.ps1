@@ -12,6 +12,9 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -Name Win -Namespace CrabAsk -MemberDefinition @'
 [DllImport("user32.dll")] public static extern int GetWindowLong(System.IntPtr h, int i);
 [DllImport("user32.dll")] public static extern int SetWindowLong(System.IntPtr h, int i, int v);
+[DllImport("user32.dll")] public static extern System.IntPtr GetForegroundWindow();
+[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(System.IntPtr h, out uint p);
+[DllImport("user32.dll")] public static extern bool IsIconic(System.IntPtr h);
 '@
 
 # Questions from chats that ask together sit one above another.
@@ -118,7 +121,7 @@ $timer.Add_Tick({
     $frames[0].Visibility = if ($second) { 'Hidden' } else { 'Visible' }
     $frames[1].Visibility = if ($second) { 'Visible' } else { 'Hidden' }
   }
-  # CRAB_SHOT saves a picture of the window and CRAB_AUTO ("allow" or "deny") presses a button, for testing.
+  # CRAB_SHOT saves a picture of the window, for checking the drawing. Nothing but a click answers.
   if ($env:CRAB_SHOT -and $script:ticks -eq 3) {
     $shot = New-Object System.Windows.Media.Imaging.RenderTargetBitmap(470, 190, 96, 96, [System.Windows.Media.PixelFormats]::Pbgra32)
     $shot.Render($window.Content)
@@ -128,9 +131,13 @@ $timer.Add_Tick({
     $png.Save($file)
     $file.Close()
   }
-  if ($env:CRAB_AUTO -and $script:ticks -eq 5) {
-    $name = if ($env:CRAB_AUTO -eq 'allow') { 'Yes' } else { 'No' }
-    $window.FindName($name).RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent)))
+  # Back at Claude: close without answering, so the normal dialog asks right there.
+  if ($data.returnTo) {
+    $h = [CrabAsk.Win]::GetForegroundWindow()
+    $front = [uint32]0
+    [void][CrabAsk.Win]::GetWindowThreadProcessId($h, [ref]$front)
+    $name = (Get-Process -Id $front -ErrorAction SilentlyContinue).ProcessName
+    if ($front -ne $PID -and $data.returnTo -contains $name -and -not [CrabAsk.Win]::IsIconic($h)) { $window.Close() }
   }
 })
 $timer.Start()

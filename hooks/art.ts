@@ -262,7 +262,7 @@ const svg = (inner: string, scale: number) =>
   `<svg xmlns="http://www.w3.org/2000/svg" width="${22 * scale}" height="${16 * scale}" viewBox="0 0 22 16" shape-rendering="crispEdges">${inner}</svg>`
 
 /** A crab dressed for its job. Running crabs hop, snap their claws and use their props. */
-export const crab = memo(function crab(role: Role, status: string, scale = 3) {
+export const crab = memo(function crab(role: Role, status: string, scale: number = 3) {
   const costume = COSTUMES[role]
   const isRunning = status === 'running'
   const body = pixels(BODY, CRAB_X, 1) + sprites(costume.hat)
@@ -288,7 +288,7 @@ export const crab = memo(function crab(role: Role, status: string, scale = 3) {
 // cheering, the other holding up a sign. Green check: all done. Blue dots: still
 // working, only part of it is done. Amber question mark: it needs you. Red cross: it stopped short.
 
-export type Outcome = 'done' | 'working' | 'asks' | 'failed'
+export type Outcome = 'done' | 'working' | 'asks' | 'failed' | 'alert'
 
 const CHEER_CLAW = ['b.b', 'bbb', '.b.', '.bb', '..b', '..b']
 const HELD_CLAW = ['b.b', 'bbb', '.b.', 'bb.']
@@ -303,6 +303,8 @@ const SIGNS: Record<Outcome, string[][]> = {
     ['.uuuuu.', 'uuuuuuu', 'uuuuuuu', 'uwuwuwu', 'uuuuuuu', 'uuuuuuu', '.uuuuu.'],
   ],
   asks: [['.aaaaa.', 'aawwwaa', 'awaaawa', 'aaaawaa', 'aaawaaa', 'aaaaaaa', '.aawaa.']],
+  // A warning: the cache or a usage limit.
+  alert: [['.aaaaa.', 'aaawaaa', 'aaawaaa', 'aaawaaa', 'aaaaaaa', 'aaawaaa', '.aaaaa.']],
   failed: [['.RRRRR.', 'RwRRRwR', 'RRwRwRR', 'RRRwRRR', 'RRwRwRR', 'RwRRRwR', '.RRRRR.']],
 }
 
@@ -345,7 +347,7 @@ export const doneFrames = memo(function doneFrames(outcome: Outcome): [number, n
 })
 
 /** A sleeping crab for the empty state. */
-export const sleepyCrab = memo(function sleepyCrab(scale = 4) {
+export const sleepyCrab = memo(function sleepyCrab(scale: number = 4) {
   const closed = BODY.map((r, i) => (i === 3 ? '................' : i === 4 ? '....kk....kk....' : r))
   const z = `<text x="15" y="3" font-size="3" font-family="${FONT}" fill="${MUTED}">z<animate attributeName="opacity" values="0;1;0" dur="2.4s" repeatCount="indefinite"/></text>`
   return {
@@ -390,7 +392,7 @@ export const tile = memo(function tile(g: Gauge) {
 })
 
 /** A thin context bar under an agent's card. */
-export const bar = memo(function bar(fraction: number, color: string, width = 120) {
+export const bar = memo(function bar(fraction: number, color: string, width: number = 120) {
   const filled = Math.round(Math.max(0, Math.min(1, fraction)) * width)
   return {
     source: `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="4" viewBox="0 0 ${width} 4"><rect width="${width}" height="4" rx="2" fill="${MUTED}" opacity="0.22"/>${filled > 0 ? `<rect width="${filled}" height="4" rx="2" fill="${color}"/>` : ''}</svg>`,

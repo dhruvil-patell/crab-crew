@@ -84,6 +84,7 @@ $canvas = $window.FindName('Crab')
 $bubble = $window.FindName('Bubble')
 $look = switch ([string]$data.outcome) {
   'working' { @{ label = 'In progress'; color = '#3E66C2'; mark = 'M 4,7 L 4,7.1 M 7,7 L 7,7.1 M 10,7 L 10,7.1' } }
+  'alert' { @{ label = [string]$data.label; color = '#B97A14'; mark = 'M 7,3.5 L 7,8 M 7,10.8 L 7,11' } }
   'asks' { @{ label = 'Needs you'; color = '#B97A14'; mark = 'M 7,3 L 7,8 M 7,11 L 7,11.1' } }
   'failed' { @{ label = 'Stopped'; color = '#C4473C'; mark = 'M 4,4 L 10,10 M 10,4 L 4,10' } }
   default { @{ label = 'Done'; color = '#2F7D55'; mark = 'M 3.5,7.5 L 6,10 L 10.5,4.5' } }

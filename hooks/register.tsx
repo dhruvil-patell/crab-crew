@@ -167,6 +167,7 @@ async function publishLimits($: EngineInterface, list: readonly SessionRateLimit
   }
   await $.store.set(LIMITS_KEY, mine)
   appliedAt.set(await $.session.id(), mine.at)
+  quietly(warnUsage($, list))
 }
 
 // When each chat last took the shared reading.
@@ -431,19 +432,9 @@ async function announce($: EngineInterface, answer: string, isFailed: boolean) {
     const text = unfinished ? `${unfinished} · ${said.text}` : said.text
     const frames = doneFrames(outcome)
     note('crawling')
-    const { exitCode, stdout, stderr } = await $.process.run(
-      [...POWERSHELL, '-STA', '-ExecutionPolicy', 'Bypass', '-File', `${root}\\scripts\\crawl.ps1`],
-      { stdin: ascii(JSON.stringify({ chat, text, outcome, ring: !isMuted, frames })), timeoutMs: 40_000 },
-    )
-    hasRung = stdout.includes('rang')
-    // A click on the crab's words opens this chat; its + queues a message for it.
-    const self: ChatRef = { sid: 'self', title: chat }
-    // The + opens the queue box inside the crab's own process and hands back what was typed.
-    const typed = /^text (".*")\s*$/m.exec(stdout)?.[1]
-    if (/^open$/m.test(stdout)) quietly(openChat($, self))
-    else if (typed) quietly(queueText($, self, JSON.parse(typed) as string))
-    else if (/^queue$/m.test(stdout)) quietly(queueFor($, self))
-    if (exitCode !== 0) throw new Error(stderr.trim().slice(0, 200) || `PowerShell exited with ${exitCode}`)
+    const ran = await sendCrab($, chat, { chat, text, outcome, ring: !isMuted, frames })
+    hasRung = ran.hasRung
+    if (ran.exitCode !== 0) throw new Error(ran.why)
     note('shown')
   } catch (err) {
     const why = err instanceof Error ? err.message : String(err)
@@ -451,6 +442,89 @@ async function announce($: EngineInterface, answer: string, isFailed: boolean) {
     await $.ui.toast(`The screen crab couldn't come out: ${why}`)
     // Never silent: if the crab didn't get as far as ringing, ring here.
     if (!hasRung) await chime($)
+  }
+}
+
+// Sends the screen crab out and acts on what was clicked. A click on its words opens this
+// chat; its + queues a message for it.
+async function sendCrab($: EngineInterface, title: string, data: Record<string, unknown>) {
+  const { exitCode, stdout, stderr } = await $.process.run(
+    [...POWERSHELL, '-STA', '-ExecutionPolicy', 'Bypass', '-File', `${$.plugin.root}\\scripts\\crawl.ps1`],
+    { stdin: ascii(JSON.stringify(data)), timeoutMs: 40_000 },
+  )
+  const self: ChatRef = { sid: 'self', title }
+  // The + opens the queue box inside the crab's own process and hands back what was typed.
+  const typed = /^text (".*")\s*$/m.exec(stdout)?.[1]
+  if (/^open$/m.test(stdout)) quietly(openChat($, self))
+  else if (typed) quietly(queueText($, self, JSON.parse(typed) as string))
+  else if (/^queue$/m.test(stdout)) quietly(queueFor($, self))
+  return { exitCode, hasRung: stdout.includes('rang'), why: stderr.trim().slice(0, 200) || `PowerShell exited with ${exitCode}` }
+}
+
+// ---------- warnings: the cache going cold, and the usage limits filling up ----------
+
+// A crab for something worth knowing before it costs you. No model is asked: it costs no tokens.
+async function alertCrab($: EngineInterface, label: string, about: string, text: string) {
+  if (!/^[A-Za-z]:[\\/]/.test($.plugin.root)) {
+    await $.ui.toast(`${label}: ${text}`)
+    return
+  }
+  // With pop-ups off, the meters in the strip still show it.
+  if ((await $.store.get(ASK_KEY)) === false) return
+  try {
+    const chat = (await read($, title)) || 'Claude'
+    const ran = await sendCrab($, chat, {
+      chat: about || chat,
+      label,
+      text,
+      outcome: 'alert',
+      ring: !(await read($, muted)),
+      frames: doneFrames('alert'),
+    })
+    if (ran.exitCode !== 0) throw new Error(ran.why)
+  } catch (err) {
+    await $.ui.toast(`${label}: ${text}`)
+  }
+}
+
+// The cache expiry each chat has already warned about, so each warns once.
+const coldWarned = new Map<string, number>()
+
+// An idle chat whose cache is nearly gone: replying now is cheaper than replying later.
+async function warnColdCache($: EngineInterface) {
+  const { cacheExpiresAt, cacheTtl } = await read($, meters)
+  const left = cacheExpiresAt - (await $.clock.now())
+  const lead = cacheTtl === '1h' ? 5 * 60_000 : 60_000
+  if (cacheExpiresAt <= 0 || left <= 0 || left > lead || (await read($, doing)).busy) return
+  const sid = await $.session.id()
+  if (coldWarned.get(sid) === cacheExpiresAt) return
+  coldWarned.set(sid, cacheExpiresAt)
+  const minutes = Math.max(1, Math.round(left / 60_000))
+  quietly(alertCrab($, 'Cache going cold', '', `About ${minutes} min left. Reply now to keep it cheaper.`))
+}
+
+// Which warnings have gone out, shared so only one chat gives each one.
+const WARNED = 'warned'
+
+// Warns once at 80% and once at 95% of each limit, for each stretch until it resets.
+async function warnUsage($: EngineInterface, list: readonly SessionRateLimit[]) {
+  const { five, week } = limitsOf(list)
+  const now = await $.clock.now()
+  for (const [name, limit] of [['5-hour', five], ['Weekly', week]] as const) {
+    const level = !limit ? 0 : limit.percentUsed >= 95 ? 95 : limit.percentUsed >= 80 ? 80 : 0
+    if (!limit || !level) continue
+    const resets = limit.resetsAt ?? ''
+    // Rounded to the hour, so a reset time that shifts by a few seconds isn't a new warning.
+    const stretch = `${name}:${Math.round((Date.parse(resets) || 0) / 3_600_000)}`
+    let isNew = false
+    await change<string[]>($, WARNED, [], sent => {
+      isNew = !sent.includes(`${stretch}:${level}`)
+      const keys = level === 95 ? [`${stretch}:80`, `${stretch}:95`] : [`${stretch}:80`]
+      return [...new Set([...sent, ...keys])].slice(-20)
+    })
+    if (!isNew) continue
+    const when = until(resets, now)
+    quietly(alertCrab($, 'Usage warning', 'all chats', `${name} limit is at ${Math.round(limit.percentUsed)}%${when ? `, ${when}` : ''}.`))
   }
 }
 
@@ -501,6 +575,8 @@ async function askPerson($: EngineInterface, tool: string, input: unknown) {
             detail: describeCall(input),
             ring: !(await read($, muted)),
             frames: doneFrames('asks'),
+            // Coming back to one of these closes the pop-up and lets the normal dialog ask.
+            returnTo: inTerminal.has(sid) ? [...TERMINALS] : ['claude'],
           }),
         ),
         timeoutMs: 600_000, // ten minutes at most; after that the normal dialog asks
@@ -780,6 +856,7 @@ export const register: Register = on => {
           if (beat % 2 === 0) await gather($)
           if (beat % 15 === 0) await publish($)
           if (beat % 15 === 0) await keepSaying($)
+          if (beat % 5 === 0) await warnColdCache($)
         } catch {
           // Try again next second.
         }

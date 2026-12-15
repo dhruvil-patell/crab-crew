@@ -128,10 +128,6 @@ function Show-QueueBox([type]$Native) {
       $move.EasingFunction = $ease
       $script:qbWindow.FindName($pair[0]).BeginAnimation($pair[1], $move)
     }
-    # CRAB_TYPE fills the box and presses Queue, for testing.
-    if ($env:CRAB_TYPE) { $script:qbBox.Text = $env:CRAB_TYPE; & $script:qbSend }
-    # CRAB_CANCEL presses Cancel, for testing.
-    if ($env:CRAB_CANCEL) { & $script:qbLeave }
   })
   [void]$script:qbWindow.ShowDialog()
   $script:qbText

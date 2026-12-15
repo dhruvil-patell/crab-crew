@@ -41,7 +41,7 @@ function memoryStore(on: On, entries: Record<string, unknown>, map: Backing) {
   on('store.keys', () => ({ value: [...map.keys()] }) as never)
 }
 
-function engine(on: On, opened: string[], seed: Record<string, unknown> = {}, hasLimits = true, backing?: Backing) {
+function engine(on: On, opened: string[], seed: Record<string, unknown> = {}, hasLimits = true, backing?: Backing, cacheMs = 45 * 60_000) {
   const clock = mock.clock(on, { now: NOW })
   ;(backing ? (o: On, entries: Record<string, unknown>) => memoryStore(o, entries, backing) : mock.store)(on, {
     ...seed,
@@ -68,7 +68,7 @@ function engine(on: On, opened: string[], seed: Record<string, unknown> = {}, ha
             { kind: 'seven_day', percentUsed: 12, resetsAt: new Date(NOW + 3 * 86_400_000).toISOString() },
           ]
         : [],
-      promptCache: { ttl: '1h', expiresAt: NOW + 45 * 60_000 },
+      promptCache: { ttl: '1h', expiresAt: NOW + cacheMs },
     },
   }) as never)
   on('command.register', () => ({ value: { command: 'crew' } }))
@@ -784,3 +784,45 @@ test('the pop-ups switch turns off every pop-up: the permission ask and the scre
   expect(ran.ask).toBe(1)
   await band.unmount()
 })
+
+test('a crab warns once when the cache is about to go cold', async ($, on) => {
+  const clock = engine(on, [], {}, true, undefined, 6 * 60_000)
+  const sent: { label?: string; text: string }[] = []
+  on('process.run', (_, e) => {
+    const stdin = (e as unknown as { init?: { stdin?: string }; stdin?: string }).init?.stdin ?? (e as unknown as { stdin?: string }).stdin
+    if (stdin) sent.push(JSON.parse(stdin))
+    return { value: { exitCode: 0, stdout: 'rang', stderr: '' } } as never
+  })
+  await $.session.start({ cwd: 'C:/work', surface: 'desktop', isInteractive: true })
+  // This cache expires 6 minutes in; the warning is for the last 5.
+  await clock.advance(40_000)
+  expect(sent).toHaveLength(0)
+  await clock.advance(60_000)
+  expect(sent).toHaveLength(1)
+  expect(sent[0]!.label).toBe('Cache going cold')
+  expect(sent[0]!.text).toMatch(/min left/)
+})
+
+test('a crab warns at 80% and 95% of a limit, once each', async ($, on) => {
+  const clock = engine(on, [])
+  const sent: { label?: string; text: string }[] = []
+  on('process.run', (_, e) => {
+    const stdin = (e as unknown as { init?: { stdin?: string }; stdin?: string }).init?.stdin ?? (e as unknown as { stdin?: string }).stdin
+    if (stdin) sent.push(JSON.parse(stdin))
+    return { value: { exitCode: 0, stdout: 'rang', stderr: '' } } as never
+  })
+  on('session.measure', (_, e) => ({ changed: e.changed }) as never)
+  await $.session.start({ cwd: 'C:/work', surface: 'desktop', isInteractive: true })
+  const measure = async (percentUsed: number) => {
+    await $.session.measure({
+      context: { window: 200_000, percent: 40 },
+      rateLimits: [{ kind: 'five_hour', percentUsed, resetsAt: new Date(NOW + 3_600_000).toISOString() }],
+      changed: ['rateLimits'],
+    } as never)
+    await clock.advance(100)
+  }
+  for (const p of [60, 81, 85, 96, 99]) await measure(p)
+  expect(sent.map(x => x.text.split(',')[0])).toEqual(['5-hour limit is at 81%', '5-hour limit is at 96%'])
+  expect(sent[0]!.label).toBe('Usage warning')
+})
+
