@@ -1,7 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import { nextRole, roleOf } from './art'
+import { nextRole, roleOf, termCrab } from './art'
 
 const NOW = 1_800_000_000_000
 
@@ -186,23 +186,29 @@ test('pressing Crew again closes the pane', async ($, on) => {
 
 
 test('the chat finishing plays the chime; an agent finishing does not; mute silences it', async ($, on) => {
-  engine(on, [])
+  const clock = engine(on, [])
+  on('model.complete', () => ({ value: { isAnswered: false, reason: 'empty-reply' } }) as never)
   const played: string[] = []
   on('audio.play', (_, e) => (played.push((e.clip as { asset: string }).asset), { value: undefined }) as never)
   // On Windows the chime goes through Windows' own sound player instead.
   on('process.run', (_, e) => {
     const cmd = (e as unknown as { argv: string[] }).argv.join(' ')
-    if (/SoundPlayer/.test(cmd) && /sounds\\done\.wav/.test(cmd)) played.push('sounds/done.wav')
-    return { value: { exitCode: 0, stdout: '', stderr: '' } } as never
+    const stdin = (e as unknown as { init?: { stdin?: string }; stdin?: string }).init?.stdin ?? (e as unknown as { stdin?: string }).stdin ?? ''
+    const isCrabBell = /crawl\.ps1/.test(cmd) && stdin.includes('"ring":true')
+    if (isCrabBell || (/SoundPlayer/.test(cmd) && /sounds\\done\.wav/.test(cmd))) played.push('sounds/done.wav')
+    return { value: { exitCode: 0, stdout: isCrabBell ? 'rang' : '', stderr: '' } } as never
   })
   on('turn.complete', () => ({ text: '' }) as never)
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
 
   await $.turn.complete({ agentId: 'a9', answer: 'ok', durationMs: 1, isAborted: false } as never)
+  await clock.advance(100)
   expect(played).toHaveLength(0)
   await $.turn.complete({ answer: 'done', durationMs: 1, isAborted: false } as never)
+  await clock.advance(100)
   expect(played).toEqual(['sounds/done.wav'])
   await $.turn.complete({ answer: 'stopped', durationMs: 1, isAborted: true } as never)
+  await clock.advance(100)
   expect(played).toHaveLength(1)
 
   const band = await $.ui.mount({ plugin: 'crab-crew', component: 'AbovePrompt', surface: 'desktop', props: {} } as never)
@@ -210,6 +216,7 @@ test('the chat finishing plays the chime; an agent finishing does not; mute sile
   await band.press({ key: 'sound-toggle' })
   expect((await band.find({ type: 'Text', text: /Muted/ }))?.text).toBe('🔕 Muted')
   await $.turn.complete({ answer: 'done', durationMs: 1, isAborted: false } as never)
+  await clock.advance(100)
   expect(played).toHaveLength(1)
 
   await band.press({ key: 'sound-toggle' }) // unmuting plays it once, to show it works
@@ -302,5 +309,143 @@ test('the strip crab changes outfit with this chat', async ($, on) => {
   await $.turn.complete({ answer: 'done', durationMs: 1, isAborted: false } as never)
   expect(JSON.stringify(await band.findAll({ type: 'Svg' }))).toContain('detective crab, running')
   await band.unmount()
+})
+
+
+test('the terminal draws the crab in character cells, and the job name in the strip', async ($, on) => {
+  engine(on, [])
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.agent.spawn({ prompt: 'x', description: 'Searching files', subagentType: 'Explore', tool_use_id: 'toolu_1', parentModel: 'claude-opus-5-5' } as never)
+
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await pane.findAll({ type: 'Raster' })).length).toBe(2)
+  await pane.unmount()
+
+  const band = await $.ui.mount({ plugin: 'crab-crew', component: 'AbovePrompt', surface: 'terminal', props: {} } as never)
+  expect(await band.find({ type: 'Text', text: /^detective$/ })).toBeTruthy()
+  await band.unmount()
+
+  const art = termCrab('research', 'running', 0)
+  expect([art.columns, art.rows]).toEqual([11, 3])
+  const view = new DataView(Uint8Array.from(atob(art.cells), c => c.charCodeAt(0)).buffer)
+  expect(view.byteLength).toBe(11 * 3 * 12)
+  const glyphs = Array.from({ length: 11 * 3 }, (_, i) => view.getUint32(i * 12, true))
+  expect(glyphs.every(g => [0x20, 0x2580, 0x2584].includes(g))).toBe(true)
+  expect(glyphs).toContain(0x2580)
+})
+
+test('muted, a crab crawls in only when another program is in front', async ($, on) => {
+  const clock = engine(on, [], { 'pref:muted': true })
+  let front = 'claude'
+  const notices: string[] = []
+  const asked: string[] = []
+  on('process.run', (_, e) => {
+    const { argv, init } = e as unknown as { argv: string[]; init?: { stdin?: string } }
+    const cmd = argv.join(' ')
+    if (/crawl\.ps1/.test(cmd)) notices.push(init?.stdin ?? (e as unknown as { stdin?: string }).stdin ?? '')
+    return { value: { exitCode: 0, stdout: /GetForegroundWindow/.test(cmd) ? `${front}\r\n` : '', stderr: '' } } as never
+  })
+  on('model.complete', (_, e) => {
+    asked.push(JSON.stringify(e))
+    return { value: { isAnswered: false, reason: 'empty-reply' } } as never
+  })
+  on('turn.complete', () => ({ text: '' }) as never)
+  on('audio.play', () => ({ value: undefined }) as never)
+  await $.session.start({ cwd: 'C:/work/Project Fire', surface: 'desktop', isInteractive: true })
+  const finish = async () => {
+    await $.turn.complete({ answer: 'I pushed it.', durationMs: 1, isAborted: false } as never)
+    await clock.advance(100) // lets the background notice run
+  }
+
+  await finish()
+  expect(notices).toHaveLength(0)
+
+  front = 'chrome'
+  await $.turn.complete({ agentId: 'a1', answer: 'x', durationMs: 1, isAborted: false } as never)
+  expect(notices).toHaveLength(0)
+  await finish()
+  expect(notices).toHaveLength(1)
+  expect(notices[0]).toContain('"chat":"Project Fire","text":"I pushed it","outcome":"done","ring":false')
+  expect(asked).toHaveLength(0)
+})
+
+test('the crab also comes out on the bare desktop, over a minimized Claude, and when unsure', async ($, on) => {
+  const clock = engine(on, [], { 'pref:muted': true })
+  let probe = { exitCode: 0, stdout: 'claude' }
+  let shown = 0
+  on('process.run', (_, e) => {
+    const cmd = (e as unknown as { argv: string[] }).argv.join(' ')
+    if (/crawl\.ps1/.test(cmd)) shown++
+    const out = /GetForegroundWindow/.test(cmd) ? probe : { exitCode: 0, stdout: '' }
+    return { value: { ...out, stderr: '' } } as never
+  })
+  on('model.complete', () => ({ value: { isAnswered: false, reason: 'empty-reply' } }) as never)
+  on('turn.complete', () => ({ text: '' }) as never)
+  on('audio.play', () => ({ value: undefined }) as never)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const finish = async (next: typeof probe) => {
+    probe = next
+    await $.turn.complete({ answer: 'Done.', durationMs: 1, isAborted: false } as never)
+    await clock.advance(100)
+  }
+  await finish({ exitCode: 0, stdout: 'claude\r\n' })
+  expect(shown).toBe(0)
+  for (const next of [{ exitCode: 0, stdout: 'explorer' }, { exitCode: 0, stdout: 'minimized' }, { exitCode: 0, stdout: '' }, { exitCode: 1, stdout: '' }]) {
+    await finish(next)
+  }
+  expect(shown).toBe(4)
+})
+
+test('with sound on, every bell comes from a crab, and a broken crab still rings', async ($, on) => {
+  const clock = engine(on, [])
+  const runs: string[] = []
+  let isBroken = false
+  on('process.run', (_, e) => {
+    const cmd = (e as unknown as { argv: string[] }).argv.join(' ')
+    const isCrab = /crawl\.ps1/.test(cmd)
+    runs.push(isCrab ? 'crab' : /SoundPlayer/.test(cmd) ? 'bell' : 'probe')
+    return { value: { exitCode: isCrab && isBroken ? 1 : 0, stdout: isCrab && !isBroken ? 'rang' : '', stderr: '' } } as never
+  })
+  on('model.complete', () => ({ value: { isAnswered: false, reason: 'empty-reply' } }) as never)
+  on('turn.complete', () => ({ text: '' }) as never)
+  on('ui.toast', () => ({ value: undefined }) as never)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const finish = async () => {
+    await $.turn.complete({ answer: 'Done.', durationMs: 1, isAborted: false } as never)
+    await clock.advance(100)
+  }
+  await finish()
+  expect(runs).toEqual(['crab'])
+  isBroken = true
+  await finish()
+  expect(runs).toEqual(['crab', 'crab', 'bell'])
+})
+
+test('the done message comes from the reply itself, with no model call, and says when it needs you', async ($, on) => {
+  const clock = engine(on, [])
+  const sent: { text: string; outcome: string }[] = []
+  let asked = 0
+  on('process.run', (_, e) => {
+    const stdin = (e as unknown as { init?: { stdin?: string }; stdin?: string }).init?.stdin ?? (e as unknown as { stdin?: string }).stdin
+    if (stdin) sent.push(JSON.parse(stdin))
+    return { value: { exitCode: 0, stdout: 'rang', stderr: '' } } as never
+  })
+  on('model.complete', () => (asked++, { value: { isAnswered: false, reason: 'empty-reply' } }) as never)
+  on('turn.complete', () => ({ text: '' }) as never)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  for (const answer of [
+    'Glad it works. The **screen crab** is on GitHub now.\n\n```\n/reload-plugins\n```',
+    'I fixed the test.\n\nShould I push it?',
+    '',
+  ]) {
+    await $.turn.complete({ answer, durationMs: 1, isAborted: false } as never)
+    await clock.advance(100)
+  }
+  expect(sent.map(x => [x.outcome, x.text])).toEqual([
+    ['done', 'The screen crab is on GitHub now'],
+    ['asks', 'Needs you: Should I push it?'],
+    ['done', 'finished replying'],
+  ])
+  expect(asked).toBe(0)
 })
 

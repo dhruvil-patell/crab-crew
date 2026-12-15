@@ -2,8 +2,8 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren, SessionRateLimit, TurnUsage } from 'claude-code'
 
 import type { Agent, Crew, HistoryItem, Meters, SharedLimits } from '../types'
-import { AMBER, CLAY, GREEN, MUTED, RED, bar, crab, nextRole, roleOf, sleepyCrab, tile, toolRole } from './art'
-import type { Gauge } from './art'
+import { AMBER, CLAY, GREEN, MUTED, RED, bar, crab, doneFrames, nextRole, roleOf, sleepyCrab, termCrab, termSleepyCrab, roleLabel, tile, toolRole } from './art'
+import type { Gauge, Outcome } from './art'
 
 const PANE = 'crab-crew'
 const KEY = 'crew:'
@@ -222,6 +222,106 @@ async function toggleSound($: EngineInterface) {
   }
 }
 
+// ---------- the crab that crawls onto the screen ----------
+
+// Prints the program whose window is in front, or "minimized" if that window is tucked away.
+const FRONT_APP = [
+  `Add-Type -Name U -Namespace W -MemberDefinition '[DllImport("user32.dll")] public static extern System.IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(System.IntPtr h, out uint p); [DllImport("user32.dll")] public static extern bool IsIconic(System.IntPtr h);'`,
+  `$h = [W.U]::GetForegroundWindow()`,
+  `$p = [uint32]0`,
+  `[void][W.U]::GetWindowThreadProcessId($h, [ref]$p)`,
+  `if ([W.U]::IsIconic($h)) { 'minimized' } else { (Get-Process -Id $p).ProcessName }`,
+].join('; ')
+
+const POWERSHELL = ['powershell', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden']
+
+// What is in front right now. The crab stays home only when that is surely Claude:
+// the bare desktop, another app, or no answer at all still gets one.
+async function frontApp($: EngineInterface) {
+  try {
+    const { exitCode, stdout } = await $.process.run([...POWERSHELL, '-Command', FRONT_APP], { timeoutMs: 15_000 })
+    return exitCode === 0 ? stdout.trim().toLowerCase() : ''
+  } catch {
+    return ''
+  }
+}
+
+const plain = (s: string) =>
+  s.replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/[*_`#>"]+/g, '').replace(/\s+/g, ' ').trim()
+
+const clip = (s: string, max = 70) => {
+  if (s.length <= max) return s
+  const head = s.slice(0, max - 1)
+  return `${head.slice(0, head.lastIndexOf(' ') > 40 ? head.lastIndexOf(' ') : head.length).trimEnd()}…`
+}
+
+// Half a sentence about the reply, taken from the reply itself, so it costs no tokens.
+function gist(answer: string): { text: string; asks: boolean } {
+  const lines = answer
+    .replace(/```[\s\S]*?```/g, '')
+    .split('\n')
+    .map(l => l.trim())
+    .filter(l => l && !/^(#|\||---)/.test(l))
+    .map(l => plain(l.replace(/^([-*+]|\d+\.)\s+/, '')))
+    .filter(Boolean)
+  const sentences = (l: string) => l.split(/(?<=[.!?])\s+/)
+  const last = lines[lines.length - 1] ?? ''
+  if (last.endsWith('?')) {
+    const all = sentences(last)
+    return { text: clip(`Needs you: ${all[all.length - 1]}`), asks: true }
+  }
+  const all = lines.flatMap(sentences)
+  // Openers like "Glad it works." say nothing about what got done.
+  const told = all.find(x => x.split(' ').length >= 4) ?? all[0]
+  return { text: told ? clip(told.replace(/[.:]$/, '')) : 'finished replying', asks: false }
+}
+
+// PowerShell reads its input in the old Windows alphabet, so send plain ASCII.
+const ascii = (s: string) => s.replace(/[\u007f-\uffff]/g, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`)
+
+// Terminal chats: their window is the terminal, so "is the Claude app in front" says nothing about them.
+const inTerminal = new Set<string>()
+
+// A chat finished. Every bell comes with a crab that says which chat and what got done,
+// and the crab rings it as the words appear. Muted, the crab only comes if you're away.
+async function announce($: EngineInterface, answer: string, isFailed: boolean) {
+  const root = $.plugin.root
+  const isMuted = await read($, muted)
+  // The crab is a Windows window: elsewhere there is only the bell.
+  if (!/^[A-Za-z]:[\\/]/.test(root)) return chime($)
+  let front = 'not checked'
+  // The last attempt is kept, so a crab that never showed can be explained.
+  const note = (result: string) =>
+    quietly($.store.set('crawl:last', { at: new Date().toISOString(), front, result }))
+  if (isMuted) {
+    if (inTerminal.has(await $.session.id())) return
+    front = await frontApp($)
+    if (front === 'claude') return note('stayed home: muted, and Claude is in front')
+  }
+
+  let hasRung = false
+  try {
+    const chat = (await read($, title)) || 'Claude'
+    const { text, asks } = gist(answer)
+    const outcome: Outcome = isFailed ? 'failed' : asks ? 'asks' : 'done'
+    const frames = doneFrames(outcome)
+    note('crawling')
+    const { exitCode, stdout, stderr } = await $.process.run(
+      [...POWERSHELL, '-STA', '-ExecutionPolicy', 'Bypass', '-File', `${root}\\scripts\\crawl.ps1`],
+      { stdin: ascii(JSON.stringify({ chat, text, outcome, ring: !isMuted, frames })), timeoutMs: 40_000 },
+    )
+    hasRung = stdout.includes('rang')
+    if (exitCode !== 0) throw new Error(stderr.trim().slice(0, 200) || `PowerShell exited with ${exitCode}`)
+    note('shown')
+  } catch (err) {
+    const why = err instanceof Error ? err.message : String(err)
+    note(`failed: ${why}`)
+    await $.ui.toast(`The screen crab couldn't come out: ${why}`)
+    // Never silent: if the crab didn't get as far as ringing, ring here.
+    if (!hasRung) await chime($)
+  }
+}
+
 // This session's crew, written where every other chat on this computer can read it.
 async function publish($: EngineInterface) {
   const sid = await $.session.id()
@@ -362,6 +462,8 @@ export const register: Register = on => {
 
     // A resumed chat keeps the title it had.
     const sid = await $.session.id()
+    if (e.surface === 'terminal') inTerminal.add(sid)
+    else inTerminal.delete(sid)
     const saved = (await $.store.get(KEY + sid)) as Crew | undefined
     const folder = e.cwd.split(/[\\/]/).filter(Boolean).pop() ?? 'Chat'
     if (!(await read($, title))) await update($, title, () => saved?.title || folder)
@@ -431,7 +533,7 @@ export const register: Register = on => {
     await refreshMeters($)
     await gather($)
     await openPane($)
-    return { text: 'Crab crew opened.' }
+    return {}
   })
 
   on('session.measure', async ($, e, next) => {
@@ -530,7 +632,7 @@ export const register: Register = on => {
     } else {
       await update($, doing, d => ({ ...d, busy: false }))
       // The chat itself finished: a soft two-note chime (agents finishing stay quiet).
-      if (!e.isAborted) quietly(chime($))
+      if (!e.isAborted) quietly(announce($, e.answer ?? '', e.reason === 'error' || e.reason === 'refusal'))
     }
     return next(e)
   }).catch(($, e, next) => next(e))
@@ -552,8 +654,9 @@ export const register: Register = on => {
     const Svg = e.surface !== 'terminal' && 'Svg' in table ? table.Svg : undefined
     const contextColor = heat((await read($, meters)).context ?? 0)
     const isMuted = await read($, muted)
+    const miniRole = chat.busy || !all[0] ? chat.role : roleOf(all[0])
     // Dressed for this chat's work, or else for the first agent's.
-    const mini = crab(chat.busy || !all[0] ? chat.role : roleOf(all[0]), 'running', 2)
+    const mini = crab(miniRole, 'running', 2)
 
     return (
       <Box flexDirection="column">
@@ -580,6 +683,9 @@ export const register: Register = on => {
           <Box flexDirection="row" alignItems="center" gap={1} flexShrink={0}>
             {Svg && (chat.busy || running > 0) && (
               <Svg source={mini.source} alt={mini.alt} width={mini.width} height={mini.height} isInteractive />
+            )}
+            {e.surface === 'terminal' && (chat.busy || running > 0) && (
+              <Text color={CLAY}>{roleLabel(miniRole)}</Text>
             )}
             <Button key="crew-open" plain onPress={() => togglePane($)}>
               <Text color={running ? CLAY : MUTED}>{running ? `${running} running` : 'Crew'}</Text>
@@ -613,6 +719,9 @@ export const register: Register = on => {
     // A narrow pane stacks each card's status under its title and uses a smaller crab,
     // so names keep their room instead of being squeezed to a few letters.
     const isNarrow = e.props.bodyColumns < 44
+    // The terminal's crab is 11 columns wide; a very narrow pane leaves it out.
+    const Raster = e.surface === 'terminal' && 'Raster' in table && e.props.bodyColumns >= 30 ? table.Raster : undefined
+    const frame = Math.floor(now / 1000)
     const statusRow = (left: RenderChildren, right: RenderChildren) =>
       isNarrow ? (
         <Box flexDirection="column" minWidth={0}>
@@ -644,6 +753,8 @@ export const register: Register = on => {
         <Box key={a.id} flexDirection="row" gap={1} borderStyle="round" borderColor={isRunning ? CLAY : MUTED} paddingX={1}>
           {Svg ? (
             <Svg source={sprite.source} alt={sprite.alt} width={sprite.width} height={sprite.height} isInteractive={isRunning} />
+          ) : Raster ? (
+            <Raster key={`crab-${a.id}`} {...termCrab(roleOf(a), a.status, frame)} />
           ) : (
             <Text color={color}>{isRunning ? '◉' : a.status === 'done' ? '✓' : '✕'}</Text>
           )}
@@ -780,6 +891,7 @@ export const register: Register = on => {
         {crews.every(c => c.agents.length === 0) && past.length === 0 && (
           <Box flexDirection="column" alignItems="center" gap={1}>
             {Svg && <Svg source={sleepy.source} alt={sleepy.alt} width={sleepy.width} height={sleepy.height} isInteractive />}
+            {Raster && <Raster key="sleepy" {...termSleepyCrab()} />}
             <Text dimColor>No agents yet. A crab shows up the moment one starts.</Text>
           </Box>
         )}

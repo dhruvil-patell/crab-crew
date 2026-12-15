@@ -1,4 +1,4 @@
-// Hand-drawn pixel art and gauges, all as SVG strings.
+// Hand-drawn pixel art and gauges: SVG strings, and character cells for the terminal.
 
 import type { Role } from '../types'
 
@@ -29,6 +29,8 @@ const PALETTE: Record<string, string> = {
   c: '#F2A7A0',
   l: '#DCEBFA',
   r: '#B5503A',
+  R: RED,
+  a: AMBER,
   m: '#D8CFC4',
 }
 
@@ -263,6 +265,60 @@ export function crab(role: Role, status: string, scale = 3) {
   }
 }
 
+// ---------- the done crab ----------
+
+// The crab that crawls onto the screen when a chat finishes: party hat, one claw
+// cheering, the other holding up a sign. Green check: done. Amber question mark:
+// it needs you. Red cross: it stopped short.
+
+export type Outcome = 'done' | 'asks' | 'failed'
+
+const CHEER_CLAW = ['b.b', 'bbb', '.b.', '.bb', '..b', '..b']
+const HELD_CLAW = ['b.b', 'bbb', '.b.', 'bb.']
+const PARTY_HAT = ['.yy.', '.pp.', 'pyyp', 'pppppp']
+
+const SIGNS: Record<Outcome, string[]> = {
+  done: ['.eeeee.', 'eeeeeee', 'eeeeewe', 'eeeewee', 'eweweee', 'eeweeee', '.eeeee.'],
+  asks: ['.aaaaa.', 'aawwwaa', 'awaaawa', 'aaaawaa', 'aaawaaa', 'aaaaaaa', '.aawaa.'],
+  failed: ['.RRRRR.', 'RwRRRwR', 'RRwRwRR', 'RRRwRRR', 'RRwRwRR', 'RwRRRwR', '.RRRRR.'],
+}
+
+/** The two walking frames of the done crab as plain pixels, which Windows draws itself. */
+export function doneFrames(outcome: Outcome): [number, number, string][][] {
+  const isParty = outcome === 'done'
+  return [0, 1].map(step => {
+    const confetti: Sprite[] = !isParty
+      ? []
+      : step
+        ? [[1, 0, ['u']], [0, 9, ['y']], [3, 2, ['p']], [20, 9, ['e']]]
+        : [[3, 0, ['y']], [0, 3, ['p']], [1, 11, ['u']], [21, 10, ['c']]]
+    const hat: Sprite[] = [
+      [9, 0, PARTY_HAT.slice(0, 3)],
+      [8, 3, PARTY_HAT.slice(3)],
+    ]
+    const layers: Sprite[] = [
+      [CRAB_X + step, 1, LEGS],
+      [CRAB_X, 1, BODY],
+      ...(isParty ? hat : []),
+      // The cheering claw waves; the other holds the sign from underneath.
+      [CRAB_X, 3 - step, CHEER_CLAW],
+      [17, step, SIGNS[outcome]],
+      [16, 7 + step, HELD_CLAW],
+      ...confetti,
+    ]
+    const out = new Map<string, [number, number, string]>()
+    for (const [dx, dy, rows] of layers) {
+      rows.forEach((row, y) => {
+        for (let x = 0; x < row.length; x++) {
+          const fill = PALETTE[row[x]!]
+          if (fill) out.set(`${x + dx},${y + dy}`, [x + dx, y + dy, fill])
+        }
+      })
+    }
+    return [...out.values()]
+  })
+}
+
 /** A sleeping crab for the empty state. */
 export function sleepyCrab(scale = 4) {
   const closed = BODY.map((r, i) => (i === 3 ? '................' : i === 4 ? '....kk....kk....' : r))
@@ -318,3 +374,74 @@ export function bar(fraction: number, color: string, width = 120) {
   }
 }
 
+
+// ---------- the terminal ----------
+
+// The terminal can't show SVG, so the same pixel art goes into character cells,
+// two pixels to a cell (one above the other) using half blocks.
+
+/** "Whatever the terminal's own color is", in a Raster cell. */
+const BLANK = 0x01000000
+
+function encode(pixelsAt: (string | undefined)[][]) {
+  const columns = pixelsAt[0]!.length
+  const rows = pixelsAt.length / 2
+  const bytes = new Uint8Array(columns * rows * 12)
+  const view = new DataView(bytes.buffer)
+  const rgb = (hex: string) => parseInt(hex.slice(1), 16)
+  let at = 0
+  for (let y = 0; y < pixelsAt.length; y += 2) {
+    for (let x = 0; x < columns; x++) {
+      const top = pixelsAt[y]![x]
+      const bottom = pixelsAt[y + 1]![x]
+      const cell = top
+        ? [0x2580, rgb(top), bottom ? rgb(bottom) : BLANK]
+        : bottom
+          ? [0x2584, rgb(bottom), BLANK]
+          : [0x20, BLANK, BLANK]
+      for (const word of cell) {
+        view.setUint32(at, word, true)
+        at += 4
+      }
+    }
+  }
+  return { columns, rows, cells: btoa(String.fromCharCode(...bytes)) }
+}
+
+// A much smaller crab than the desktop's: 11 cells wide and 3 lines tall, the
+// height of the text beside it. The hat's color says what job it is doing.
+const HATS: Record<Role, string> = { build: 'y', research: 'n', plan: 'p', review: 'u', other: 'g' }
+
+const SMALL = [
+  '...hhhhh...',
+  'b..wk.kw..b',
+  'bb.d...d.bb',
+  '.bbbbbbbbb.',
+  '..bbbkbbb..',
+  '..d.d.d.d..',
+]
+// The same crab a moment later, claws lowered.
+const SNAP = [
+  '...hhhhh...',
+  '...wk.kw...',
+  'b..d...d..b',
+  'bbbbbbbbbbb',
+  '..bbbkbbb..',
+  '.d.d...d.d.',
+]
+
+const paint = (rows: string[], hat: string) =>
+  rows.map(row => Array.from(row, key => PALETTE[key === 'h' ? hat : key]))
+
+/** The terminal's crab. A running one changes pose as `frame` alternates between 0 and 1. */
+export function termCrab(role: Role, status: string, frame = 0) {
+  return encode(paint(status === 'running' && frame % 2 ? SNAP : SMALL, HATS[role]))
+}
+
+export function termSleepyCrab() {
+  // No hat, and shut eyes.
+  return encode(paint(SMALL.map((r, i) => (i === 0 ? '...........' : i === 1 ? 'b..kk.kk..b' : r)), 'g'))
+}
+
+/** The job's name, for the terminal's strip. */
+export const roleLabel = (role: Role) => COSTUMES[role].label
