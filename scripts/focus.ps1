@@ -44,6 +44,14 @@ namespace CrabFocus {
 }
 '@
 
+# This script is started hidden, and Windows then applies "hidden" to the first window it asks
+# to show, whatever it asked for. Spend that on an empty window of our own, or Claude gets hidden.
+Add-Type -AssemblyName System.Windows.Forms
+$spare = New-Object System.Windows.Forms.NativeWindow
+$spare.CreateHandle((New-Object System.Windows.Forms.CreateParams))
+[void][CrabFocus.Native]::ShowWindow($spare.Handle, 0)
+$spare.DestroyHandle()
+
 # The desktop app: its main window, which stays alive but hidden while the app sits in the tray.
 if ($Surface -ne 'terminal') {
   $pids = [uint32[]]@(Get-Process -Name 'claude' -ErrorAction SilentlyContinue |

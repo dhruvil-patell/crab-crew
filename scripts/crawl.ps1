@@ -2,8 +2,8 @@
 # finished, and crawls back out. Reads JSON on stdin:
 # { "chat": "...", "text": "...", "outcome": "done" | "working" | "asks" | "failed", "ring": true, "frames": [ [[x,y,"#rrggbb"],...], [...] ] }.
 # With "ring" it plays the finish bell as the words appear, and prints "rang".
-# It never takes the keyboard. Click the crab to send it away, the words to open the chat
-# (prints "open"), or the + to queue a message for the chat: the queue box opens right here, already
+# It never takes the keyboard. Click the crab or its words to open the chat
+# (prints "open"), or the +to queue a message for the chat: the queue box opens right here, already
 # built while the crab was talking, and what is typed is printed as: text "<json>". It stays while the mouse is on it.
 
 $ErrorActionPreference = 'Stop'
@@ -38,7 +38,8 @@ for ($i = 0; $i -lt 4; $i++) {
         ShowInTaskbar="False" ShowActivated="False" Width="440" Height="92" Cursor="Hand">
   <!-- Pinned to the right edge, so the words end the same distance from the screen however short they are. -->
   <StackPanel x:Name="Walker" Orientation="Horizontal" VerticalAlignment="Bottom" HorizontalAlignment="Right" Margin="0,0,14,0">
-    <Canvas x:Name="Crab" Width="96" Height="64" VerticalAlignment="Bottom" SnapsToDevicePixels="True"/>
+    <!-- Barely-there fill: without it a click between the crab's legs falls through to the window behind. -->
+    <Canvas x:Name="Crab" Width="96" Height="64" VerticalAlignment="Bottom" SnapsToDevicePixels="True" Background="#01000000"/>
     <Border x:Name="Bubble" Margin="6,0,0,14" MaxWidth="312" Padding="12,8" CornerRadius="10" VerticalAlignment="Bottom"
             Background="#FFF6EE" BorderBrush="#D97757" BorderThickness="2" Visibility="Hidden" Cursor="Hand">
       <StackPanel>
@@ -146,10 +147,9 @@ $window.Add_SourceInitialized({
   [void][Crab.Win]::SetWindowLong($h, -20, ($style -bor 0x08000000 -bor 0x80))
 })
 $script:action = ''
-# The words open the chat; the + asks to queue something; the crab, or anywhere else, just sends it away.
-$bubble.Add_MouseLeftButtonUp({ $script:action = 'open'; $_.Handled = $true; $window.Close() })
+# The crab and its words both open the chat; the + asks to queue something. Left alone, it walks off.
 $window.FindName('Queue').Add_Click({ $script:action = 'queue'; $window.Close() })
-$window.Add_MouseLeftButtonUp({ $window.Close() })
+$window.Add_MouseLeftButtonUp({ $script:action = 'open'; $window.Close() })
 
 $script:phase = 'in'
 $script:ticks = 0
