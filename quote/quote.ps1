@@ -1,5 +1,5 @@
-# The crab brings one motivational quote a day. Windows Task Scheduler runs this, so Claude
-# does not have to be open. The window stays until it is dismissed.
+# The crab brings one motivational quote a day. A program of its own: Windows Task Scheduler runs
+# it, Claude never loads it, so it costs no tokens. The window stays until it is dismissed.
 #   -Now   show today's quote at once, even if it was already dismissed today.
 param([switch]$Now)
 
@@ -59,59 +59,100 @@ Add-Type -AssemblyName System.Windows.Forms
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent" Topmost="True"
-        ShowInTaskbar="False" ShowActivated="False" Width="560" SizeToContent="Height">
-  <StackPanel Orientation="Horizontal">
-    <Canvas x:Name="Crab" Width="96" Height="64" VerticalAlignment="Bottom" SnapsToDevicePixels="True"/>
-    <Border Margin="6,0,0,6" Width="450" Padding="22,16" CornerRadius="12"
-            Background="#FFF6EE" BorderBrush="#D97757" BorderThickness="2">
+        ShowInTaskbar="False" ShowActivated="False" Width="496" SizeToContent="Height">
+  <StackPanel Margin="8">
+    <Border CornerRadius="18,18,0,0" Padding="26,16,20,22">
+      <Border.Background>
+        <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+          <GradientStop Color="#1F1E46" Offset="0"/>
+          <GradientStop Color="#4A3160" Offset="0.65"/>
+          <GradientStop Color="#E8906F" Offset="1"/>
+        </LinearGradientBrush>
+      </Border.Background>
       <StackPanel>
         <DockPanel>
           <Button x:Name="Close" DockPanel.Dock="Right" Content="&#x2715;" Background="Transparent" BorderThickness="0"
-                  Foreground="#8A6A58" Cursor="Hand" ToolTip="Dismiss"/>
-          <TextBlock Text="Your quote for today" FontFamily="Segoe UI" FontSize="13" FontWeight="SemiBold" Foreground="#B9582F"/>
+                  Foreground="#C9BFE0" FontSize="14" Cursor="Hand" ToolTip="Dismiss"/>
+          <TextBlock x:Name="Head" FontFamily="Segoe UI" FontSize="13" FontWeight="SemiBold" Foreground="#FFC98B"/>
         </DockPanel>
-        <TextBlock x:Name="Words" FontFamily="Georgia" FontSize="22" Foreground="#2B1D18" TextWrapping="Wrap" Margin="0,10,0,8"/>
-        <TextBlock x:Name="Who" FontFamily="Segoe UI" FontSize="13" Foreground="#5E3B26" TextWrapping="Wrap"/>
-        <Button x:Name="Done" Content="Dismiss" HorizontalAlignment="Right" Padding="20,7" Margin="0,12,0,0" Cursor="Hand"
-                Background="#D97757" Foreground="#FFFFFF" BorderBrush="#D97757" FontFamily="Segoe UI" FontSize="14" FontWeight="SemiBold"/>
+        <TextBlock x:Name="Words" FontFamily="Georgia" FontSize="23" LineHeight="31" Foreground="#FFF6E8"
+                   TextWrapping="Wrap" Margin="0,12,0,10"/>
+        <TextBlock x:Name="Who" FontFamily="Segoe UI" FontSize="13" Foreground="#FFE3C4" TextWrapping="Wrap"/>
       </StackPanel>
     </Border>
+    <Grid Height="84">
+      <Canvas x:Name="Scene" SnapsToDevicePixels="True"/>
+      <Button x:Name="Done" Content="Dismiss" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,18,12"
+              Cursor="Hand" Foreground="#FFF6E8" FontFamily="Segoe UI" FontSize="14" FontWeight="SemiBold">
+        <Button.Template>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="Back" Background="#1F1E46" CornerRadius="15" Padding="24,6">
+              <ContentPresenter/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Back" Property="Background" Value="#4A3160"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Button.Template>
+      </Button>
+    </Grid>
   </StackPanel>
 </Window>
 '@
 $window = [System.Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $xaml))
+$window.FindName('Head').Text = 'Good ' + $(if ((Get-Date).Hour -lt 12) { 'morning' } elseif ((Get-Date).Hour -lt 18) { 'afternoon' } else { 'evening' }) + ' - ' + (Get-Date -Format 'dddd, MMMM d')
 $window.FindName('Words').Text = [string][char]0x201C + $pick[0] + [char]0x201D
 $window.FindName('Who').Text = [string][char]0x2014 + ' ' + $pick[1]
 
-# The crab, 4 pixels to a square: o body, k eye, y the sun it holds up.
+# The beach under the words: the sun coming up over the sea, and the crab on the sand.
+$scene = $window.FindName('Scene')
+[System.Windows.Media.RenderOptions]::SetEdgeMode($scene, 'Aliased')
+function Add-Shape($shape, $x, $y, $w, $h, $color) {
+  $shape.Width = $w
+  $shape.Height = $h
+  $shape.Fill = $color
+  [System.Windows.Controls.Canvas]::SetLeft($shape, $x)
+  [System.Windows.Controls.Canvas]::SetTop($shape, $y)
+  [void]$scene.Children.Add($shape)
+}
+function Add-Box($x, $y, $w, $h, $color) { Add-Shape (New-Object System.Windows.Shapes.Rectangle) $x $y $w $h $color }
+
+# Sky down to the horizon, then sea, then sand with round bottom corners.
+Add-Box 0 0 480 28 '#E8906F'
+# The sun, half above the water, built of 4 pixel rows.
+foreach ($row in @(@(4, 24), @(8, 40), @(12, 52), @(16, 60), @(20, 64), @(24, 68))) {
+  Add-Box (300 - $row[1] / 2) (28 - 28 + $row[0]) $row[1] 4 '#FFD36B'
+}
+Add-Box 0 28 480 28 '#2F6485'
+foreach ($wave in @(@(280, 32, 40), @(288, 40, 24), @(296, 48, 12))) { Add-Box $wave[0] $wave[1] $wave[2] 4 '#FFD36B' }
+foreach ($wave in @(@(20, 36, 28), @(140, 44, 36), @(204, 34, 20), @(372, 40, 32), @(440, 48, 24))) { Add-Box $wave[0] $wave[1] $wave[2] 4 '#7FB6C9' }
+$sand = New-Object System.Windows.Shapes.Path
+$sand.Data = [System.Windows.Media.Geometry]::Parse('M0,56 H480 V66 A18,18 0 0 1 462,84 H18 A18,18 0 0 1 0,66 Z')
+$sand.Fill = '#F2D4A0'
+[void]$scene.Children.Add($sand)
+foreach ($grain in @(@(120, 68), @(164, 76), @(208, 64), @(252, 72), @(308, 66), @(96, 76))) { Add-Box $grain[0] $grain[1] 4 4 '#D9B47A' }
+
+# The crab, 4 pixels to a square: o body, d shade, k eye, w eye shine.
 $art = @(
-  '                  y     ',
-  '                 yyy    ',
-  '    oo            y     ',
-  '     o           o      ',
-  '     oooooooooooooo     ',
-  '     oookoooooookoo     ',
-  '     oookoooooookoo     ',
-  '     oooooooooooooo     ',
-  '     oooooooooooooo     ',
-  '      o  o    o  o      ',
-  '      o  o    o  o      '
+  ' oo           oo ',
+  'o  o         o  o',
+  'oo o         o oo',
+  ' ooo  w   w  ooo ',
+  '  oo  k   k  oo  ',
+  '   ooooooooooo   ',
+  '   ooooooooooo   ',
+  '   ooodddddooo   ',
+  '    ddddddddd    ',
+  '   d d     d d   ',
+  '  d  d     d  d  '
 )
-$canvas = $window.FindName('Crab')
-[System.Windows.Media.RenderOptions]::SetEdgeMode($canvas, 'Aliased')
-$canvas.Height = 4 * $art.Count
-$colors = @{ 'o' = '#D97757'; 'k' = '#2B1D18'; 'y' = '#F2B134' }
+$colors = @{ 'o' = '#D9603F'; 'd' = '#B4472D'; 'k' = '#1F1E46'; 'w' = '#FFF6E8' }
 for ($y = 0; $y -lt $art.Count; $y++) {
   for ($x = 0; $x -lt $art[$y].Length; $x++) {
     $c = [string]$art[$y][$x]
-    if (-not $colors.ContainsKey($c)) { continue }
-    $r = New-Object System.Windows.Shapes.Rectangle
-    $r.Width = 4
-    $r.Height = 4
-    $r.Fill = $colors[$c]
-    [System.Windows.Controls.Canvas]::SetLeft($r, 4 * $x)
-    [System.Windows.Controls.Canvas]::SetTop($r, 4 * $y)
-    [void]$canvas.Children.Add($r)
+    if ($colors.ContainsKey($c)) { Add-Box (28 + 4 * $x) (34 + 4 * $y) 4 4 $colors[$c] }
   }
 }
 

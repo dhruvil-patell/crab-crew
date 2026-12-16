@@ -39,16 +39,16 @@ Answer `y` to add the marketplace, then pick a scope ("user" loads it in every c
 
 ## Daily quote
 
-A crab shows one motivational quote a day, whether or not Claude is running (Windows only). It appears from 7 am, or the next time the computer is on, and stays until you press **Dismiss**.
+A small program of its own in `quote/`, apart from the mod: Windows runs it, Claude never loads it, so it uses no tokens. A crab on a sunrise beach shows one quote a day, from 7 am or the next time you sign in or unlock the computer, and stays until you press **Dismiss** (Windows only).
 
 Run these from the plugin folder. Turn it on, once:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\quote-install.ps1
+powershell -ExecutionPolicy Bypass -File quote\install.ps1
 ```
 
 Turn it off:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\quote-install.ps1 -Remove
+powershell -ExecutionPolicy Bypass -File quote\install.ps1 -Remove
 ```
