@@ -36,3 +36,19 @@ In a Claude Code terminal session, type:
 ```
 
 Answer `y` to add the marketplace, then pick a scope ("user" loads it in every chat).
+
+## Daily quote
+
+A crab shows one motivational quote a day, whether or not Claude is running (Windows only). It appears from 7 am, or the next time the computer is on, and stays until you press **Dismiss**.
+
+Run these from the plugin folder. Turn it on, once:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\quote-install.ps1
+```
+
+Turn it off:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\quote-install.ps1 -Remove
+```
