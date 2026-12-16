@@ -44,6 +44,7 @@ export type AwakeHold = { owner: string; at: number }
 
 export type Meters = {
   context: number | null
+  isContextEstimated?: boolean
   fiveHour: number | null
   fiveHourResets: string
   week: number | null

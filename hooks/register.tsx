@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register, RenderChildren, SessionRateLimit, TurnUsage } from 'claude-code'
+import type { EngineInterface, Register, RenderChildren, SessionContextUsage, SessionRateLimit, TurnUsage } from 'claude-code'
 
 import type { Agent, AwakeHold, Crew, HistoryItem, Meters, SharedLimits } from '../types'
 import { AMBER, CLAY, GREEN, MUTED, RED, bar, chatIcon, crab, doneFrames, nextRole, roleOf, sleepyCrab, termCrab, termSleepyCrab, roleLabel, tile, toolRole } from './art'
@@ -14,6 +14,7 @@ const ALIVE_FOR = 90_000
 
 const NO_METERS: Meters = {
   context: null,
+  isContextEstimated: false,
   fiveHour: null,
   fiveHourResets: '',
   week: null,
@@ -102,7 +103,11 @@ function gauges(m: Meters, now: number): Gauge[] {
   return [
     limit('5-hour', m.fiveHour, m.fiveHourResets),
     limit('Weekly', m.week, m.weekResets),
-    { ...limit('Context', m.context, ''), sub: m.context === null ? 'after next reply' : 'of the window' },
+    {
+      ...limit('Context', m.context, ''),
+      ...(m.isContextEstimated && m.context !== null ? { value: `~${Math.round(m.context)}%` } : {}),
+      sub: m.context === null ? 'after next reply' : m.isContextEstimated ? 'estimate' : 'of the window',
+    },
     {
       label: 'Cache',
       value: isWarm ? timer(left) : 'cold',
@@ -119,12 +124,44 @@ function gauges(m: Meters, now: number): Gauge[] {
 // (every second while agents run) doesn't ask the engine for it again.
 const windows = new Map<string, number>()
 
+// The size /context measures a chat against. It is the compaction window, which can be smaller
+// than the model's own, so it is asked for once and again only when the model's window changes.
+const limits = new Map<string, { window: number; max: number }>()
+// Chats that just compacted, and how many more ticks should re-read their context.
+const recheck = new Map<string, number>()
+
+async function contextFill($: EngineInterface, sid: string, context: SessionContextUsage) {
+  const { tokens, window } = context
+  const held = limits.get(sid)
+  let max = held && held.window === window ? held.max : 0
+  let estimate: number | null = null
+  // With no reading yet (a new or just-compacted chat) a local estimate stands in; it is free.
+  if (!max || tokens === undefined) {
+    try {
+      const full = (await $.session.usage({ breakdown: 'summary' })).context.breakdown
+      if (full?.rawMaxTokens) {
+        max = full.rawMaxTokens
+        limits.set(sid, { window, max })
+        estimate = Math.round((full.totalTokens / max) * 100)
+      }
+    } catch {
+      // The plain figures below still work.
+    }
+  }
+  windows.set(sid, max || window || 200_000)
+  if (tokens === undefined) return { context: estimate, isContextEstimated: estimate !== null }
+  return {
+    context: max ? Math.min(100, Math.round((tokens / max) * 100)) : (context.percent ?? null),
+    isContextEstimated: false,
+  }
+}
+
 async function refreshMeters($: EngineInterface) {
   const usage = await $.session.usage()
-  windows.set(await $.session.id(), usage.context.window || 200_000)
+  const fill = await contextFill($, await $.session.id(), usage.context)
   await update($, meters, m => ({
     ...m,
-    context: usage.context.percent ?? null,
+    ...fill,
     cacheExpiresAt: usage.promptCache?.expiresAt ?? 0,
     cacheTtl: usage.promptCache?.ttl ?? m.cacheTtl,
   }))
@@ -411,6 +448,8 @@ async function announce($: EngineInterface, answer: string, isFailed: boolean) {
   const isMuted = await read($, muted)
   // The crab is a Windows window: elsewhere there is only the bell. With pop-ups off it is the same.
   if (!/^[A-Za-z]:[\\/]/.test(root) || (await $.store.get(ASK_KEY)) === false) return chime($)
+  // A question to answer comes with its own window, in place of the crab.
+  if (!isFailed && gist(answer).asks && (await askFromReply($, answer))) return
   let front = 'not checked'
   // The last attempt is kept, so a crab that never showed can be explained.
   const note = (result: string) =>
@@ -552,6 +591,8 @@ const DENIED =
  * and when nobody presses anything. It never answers by itself.
  */
 async function askPerson($: EngineInterface, tool: string, input: unknown) {
+  // A question isn't a yes or no: it has its own dialog (or the grill window).
+  if (tool === 'AskUserQuestion') return undefined
   const root = $.plugin.root
   // The last ask is kept, like the screen crab's, so a pop-up that never showed can be explained.
   const note = (result: string, front = '') =>
@@ -592,6 +633,107 @@ async function askPerson($: EngineInterface, tool: string, input: unknown) {
     note(`left to the dialog: pop-up failed: ${err instanceof Error ? err.message : String(err)}`, front)
   }
   return undefined
+}
+
+// ---------- questions: the crab asks, one at a time ----------
+
+// Said beside each request, so questions come through the tool the crab can show.
+const ASK_WITH_TOOL = 'When you need an answer or a decision from the user, ask with the AskUserQuestion tool rather than writing the question in chat.'
+
+const ONE_AT_A_TIME = [
+  'This replaces the instructions above about asking in rounds: ask exactly one question at a time.',
+  'Ask it by calling AskUserQuestion with that single question and 2 to 4 options, your recommended answer first,',
+  'instead of writing the question in chat. Wait for the answer before working out the next question.',
+].join(' ')
+
+type Question = { question: string; multiSelect?: boolean; options?: { label: string; description?: string }[] }
+
+// Shows each question in the crab's window and collects the answers. Returns nothing when the
+// window can't be used or is closed, which leaves the questions to Claude's own dialog.
+// Only when you're somewhere else: at Claude or your terminal, the question is asked there.
+async function crabAsks($: EngineInterface, questions: readonly Question[]) {
+  const root = $.plugin.root
+  if (!/^[A-Za-z]:[\\/]/.test(root) || (await $.store.get(ASK_KEY)) === false) return undefined
+  const inTerm = inTerminal.has(await $.session.id())
+  const front = await frontApp($)
+  if (inTerm ? TERMINALS.has(front) : front === 'claude') return undefined
+  const answers: Record<string, string> = {}
+  for (const [i, q] of questions.entries()) {
+    const said = await askWindow($, inTerm, {
+      count: questions.length > 1 ? `question ${i + 1} of ${questions.length}` : 'your turn',
+      question: q.question,
+      multi: q.multiSelect === true,
+      options: (q.options ?? []).map(o => ({ label: o.label, about: o.description ?? '' })),
+    })
+    if (said === undefined) return undefined
+    answers[q.question] = said
+  }
+  return answers
+}
+
+const decode = (b64: string) => new TextDecoder().decode(Uint8Array.from(atob(b64), c => c.charCodeAt(0)))
+
+// One question in the crab's window: what was answered, or nothing if it was closed. A program
+// run can last ten minutes at most, so the window hands back its half-typed words and reopens.
+async function askWindow($: EngineInterface, inTerm: boolean, ask: { count: string; question: string; multi: boolean; options: { label: string; about: string }[] }) {
+  let draft = ''
+  for (let round = 0; round < 50; round++) {
+    const { exitCode, stdout } = await $.process.run(
+      [...POWERSHELL, '-STA', '-ExecutionPolicy', 'Bypass', '-File', `${$.plugin.root}\\scripts\\grill.ps1`],
+      {
+        stdin: ascii(
+          JSON.stringify({
+            ...ask,
+            chat: (await read($, title)) || 'Claude',
+            draft,
+            ring: round === 0 && !(await read($, muted)),
+            frames: doneFrames('asks'),
+            // Coming back to one of these closes the window, so the question is asked right there.
+            returnTo: inTerm ? [...TERMINALS] : ['claude'],
+          }),
+        ),
+        timeoutMs: 600_000,
+      },
+    )
+    const said = stdout.trim()
+    // A window that broke is not one you closed: the caller still has to tell you something.
+    if (exitCode !== 0) throw new Error(`the question window exited with ${exitCode}`)
+    if (!said) return undefined
+    if (!said.startsWith('again:')) return decode(said)
+    draft = decode(said.slice(6))
+  }
+  return undefined
+}
+
+// How many requests each chat has had, so an answer to an old question isn't sent into newer work.
+const requests = new Map<string, number>()
+
+// A reply that ends on a question finds you elsewhere: answer it in the window and the chat carries
+// on. Says whether the window was used.
+async function askFromReply($: EngineInterface, answer: string) {
+  const sid = await $.session.id()
+  const inTerm = inTerminal.has(sid)
+  const front = await frontApp($)
+  if (inTerm ? TERMINALS.has(front) : front === 'claude') return false
+  const lines = answer.replace(/```[\s\S]*?```/g, '').split('\n').map(l => plain(l)).filter(Boolean)
+  const question = lines.slice(-6).join('\n').slice(-600)
+  const last = (lines[lines.length - 1] ?? '').split(/(?<=[.!?])\s+/).pop() ?? ''
+  const isYesNo = /^(should|shall|want|do|does|did|can|could|is|are|would|may|will)\b/i.test(last)
+  const before = requests.get(sid) ?? 0
+  try {
+    const said = await askWindow($, inTerm, {
+      count: 'your turn',
+      question,
+      multi: false,
+      options: isYesNo ? [{ label: 'Yes', about: '' }, { label: 'No', about: '' }] : [],
+    })
+    if (said !== undefined && (requests.get(sid) ?? 0) === before) {
+      quietly($.prompt.submit({ text: said.slice(0, 4000), asUser: true }))
+    }
+    return true
+  } catch {
+    return false
+  }
 }
 
 // ---------- opening a chat, and queueing something for it ----------
@@ -853,6 +995,11 @@ export const register: Register = on => {
           const isCounting = (await read($, meters)).cacheExpiresAt > now - 2000
           // Every second while something moves; every 15s otherwise, so reset times still count down.
           if (isBusy || isCounting || beat % 15 === 0) await update($, clockNow, () => now)
+          const left = recheck.get(sid) ?? 0
+          if (left > 0) {
+            recheck.set(sid, left - 1)
+            await refreshMeters($)
+          }
           if (beat % 2 === 0) await gather($)
           if (beat % 15 === 0) await publish($)
           if (beat % 15 === 0) await keepSaying($)
@@ -894,7 +1041,9 @@ export const register: Register = on => {
 
   on('prompt.submit', async ($, e, next) => {
     // A new request starts a new plan.
-    plans.delete(await $.session.id())
+    const asking = await $.session.id()
+    requests.set(asking, (requests.get(asking) ?? 0) + 1)
+    plans.delete(asking)
     // The first thing asked names the chat in other chats' panes.
     const first = e.text.split('\n').find(l => l.trim())?.trim() ?? ''
     const current = await read($, title)
@@ -906,6 +1055,8 @@ export const register: Register = on => {
         await publish($)
       }
     }
+    const canPop = /^[A-Za-z]:[\\/]/.test($.plugin.root) && (await $.store.get(ASK_KEY)) !== false
+    if (canPop && !first.startsWith('/')) return next({ ...e, context: [...(e.context ?? []), ASK_WITH_TOOL] })
     return next(e)
   }).catch(($, e, next) => next(e))
 
@@ -927,6 +1078,28 @@ export const register: Register = on => {
     if (e.changed.includes('rateLimits')) await publishLimits($, e.rateLimits)
     await refreshMeters($)
     return next(e)
+  }).catch(($, e, next) => next(e))
+
+  // A typed or automatic /compact sends no new reading, so look again once it has landed.
+  on('session.compact', async ($, e, next) => {
+    const done = await next(e)
+    if (!e.agentId && e.trigger !== 'precompute' && !('skip' in done && done.skip !== undefined)) {
+      recheck.set(await $.session.id(), 3)
+    }
+    return done
+  }).catch(($, e, next) => next(e))
+
+  on('skill.prompt', async ($, e, next) => {
+    const out = await next(e)
+    if (!/(^|:)grill/.test(e.skill)) return out
+    return { ...out, text: `${out.text}\n\n${ONE_AT_A_TIME}` }
+  }).catch(($, e, next) => next(e))
+
+  on('tool.call', { tool: 'AskUserQuestion' }, async ($, e, next) => {
+    const { questions, answers: already } = e as unknown as { questions: Question[]; answers?: object }
+    if (already && Object.keys(already).length) return next(e)
+    const answers = await crabAsks($, questions)
+    return answers ? ({ result: { questions, answers } } as never) : next(e)
   }).catch(($, e, next) => next(e))
 
   on('agent.spawn', async ($, e, next) => {
@@ -1086,9 +1259,6 @@ export const register: Register = on => {
             </Button>
             <Button key="compact-chat" plain onPress={() => compactChat($)}>
               <Text color={contextColor}>⇣ Compact</Text>
-            </Button>
-            <Button key="queue-chat" plain onPress={() => quietly(queueFor($, { sid: 'self', title: '' }))}>
-              <Text color={CLAY}>＋ Queue</Text>
             </Button>
             <Button key="sound-toggle" plain onPress={() => toggleSound($)}>
               <Text color={isMuted ? MUTED : CLAY}>{isMuted ? '🔕 Muted' : '🔔 Sound'}</Text>

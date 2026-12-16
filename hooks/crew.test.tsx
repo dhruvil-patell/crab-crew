@@ -41,7 +41,7 @@ function memoryStore(on: On, entries: Record<string, unknown>, map: Backing) {
   on('store.keys', () => ({ value: [...map.keys()] }) as never)
 }
 
-function engine(on: On, opened: string[], seed: Record<string, unknown> = {}, hasLimits = true, backing?: Backing, cacheMs = 45 * 60_000) {
+function engine(on: On, opened: string[], seed: Record<string, unknown> = {}, hasLimits = true, backing?: Backing, cacheMs = 45 * 60_000, live: { tokens?: number; estimate: number } = { tokens: 84_000, estimate: 0 }) {
   const clock = mock.clock(on, { now: NOW })
   ;(backing ? (o: On, entries: Record<string, unknown>) => memoryStore(o, entries, backing) : mock.store)(on, {
     ...seed,
@@ -58,10 +58,14 @@ function engine(on: On, opened: string[], seed: Record<string, unknown> = {}, ha
     },
   })
   on('session.id', () => ({ value: 'me' }))
-  on('session.usage', () => ({
+  on('session.usage', (_, e) => ({
     value: {
       startedAt: NOW,
-      context: { window: 200_000, percent: 42 },
+      context: {
+        window: 200_000,
+        ...(live.tokens === undefined ? {} : { tokens: live.tokens, percent: Math.round(live.tokens / 2000) }),
+        ...((e as { breakdown?: string }).breakdown ? { breakdown: { rawMaxTokens: 160_000, totalTokens: live.estimate } } : {}),
+      },
       rateLimits: hasLimits
         ? [
             { kind: 'five_hour', percentUsed: 37, resetsAt: new Date(NOW + 2 * 3_600_000 + 15 * 60_000).toISOString() },
@@ -463,9 +467,9 @@ test('the done message comes from the reply itself, with no model call, and says
     await $.turn.complete({ answer, durationMs: 1, isAborted: false } as never)
     await clock.advance(100)
   }
-  expect(sent.map(x => [x.outcome, x.text])).toEqual([
+  expect((sent[1] as unknown as { question: string }).question).toContain('Should I push it?')
+  expect(sent.filter(x => x.text !== undefined).map(x => [x.outcome, x.text])).toEqual([
     ['done', 'The screen crab is on GitHub now'],
-    ['asks', 'Needs you: Should I push it?'],
     ['done', 'finished replying'],
   ])
   expect(asked).toBe(0)
@@ -520,9 +524,8 @@ test('the crab only gets a check when everything is finished', async ($, on) => 
   await $.agent.spawn({ prompt: 'x', description: 'Long job', subagentType: 'general-purpose', tool_use_id: 'a', parentModel: 'claude-opus-5-5' } as never)
   await finish('Started a long job.')
 
-  expect(sent.map(x => [x.outcome, x.text])).toEqual([
+  expect(sent.filter(x => x.text !== undefined).map(x => [x.outcome, x.text])).toEqual([
     ['working', '1 of 3 steps done · Fixed the first part'],
-    ['done', 'Needs you: Should I push it?'],
     ['done', 'Fixed it'],
     ['working', '1 agent still working · Started a long job'],
   ])
@@ -669,8 +672,8 @@ test('the + queues a message: this chat sends it to wait its turn, another chat 
   on('ui.toast', () => ({ value: undefined }) as never)
   await $.session.start({ cwd: 'C:/work/Project Fire', surface: 'desktop', isInteractive: true })
 
-  const band = await $.ui.mount({ plugin: 'crab-crew', component: 'AbovePrompt', surface: 'desktop', props: {} } as never)
-  await band.press({ key: 'queue-chat' })
+  const band = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await band.press({ key: 'queue-self' })
   expect(ran.queue).toBe(1)
   expect(sent).toEqual(['Run the tests next — then push'])
   await band.unmount()
@@ -689,8 +692,8 @@ test('an empty or cancelled queue box sends nothing', async ($, on) => {
   on('prompt.submit', (_, e) => (sent.push((e as { text: string }).text), { text: (e as { text: string }).text }) as never)
   const ran = helpers(on, { queue: '' })
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
-  const band = await $.ui.mount({ plugin: 'crab-crew', component: 'AbovePrompt', surface: 'desktop', props: {} } as never)
-  await band.press({ key: 'queue-chat' })
+  const band = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await band.press({ key: 'queue-self' })
   expect(ran.queue).toBe(1)
   expect(sent).toHaveLength(0)
   await band.unmount()
@@ -826,3 +829,112 @@ test('a crab warns at 80% and 95% of a limit, once each', async ($, on) => {
   expect(sent[0]!.label).toBe('Usage warning')
 })
 
+
+test('context is measured against the compaction window and follows a typed /compact', async ($, on) => {
+  const live: { tokens?: number; estimate: number } = { tokens: 84_000, estimate: 0 }
+  const clock = engine(on, [], {}, true, undefined, undefined, live)
+  on('session.compact', () => ({ messages: [{ role: 'user', text: 'summary', toolUses: [] }] }) as never)
+  const shows = async (pattern: RegExp) => {
+    const band = await $.ui.mount({ plugin: 'crab-crew', component: 'AbovePrompt', surface: 'terminal', props: {} } as never)
+    const found = await band.find({ type: 'Text', text: pattern })
+    await band.unmount()
+    return Boolean(found)
+  }
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  expect(await shows(/^53%/)).toBe(true) // 84k of the 160k compaction window, not of 200k
+
+  live.tokens = undefined
+  live.estimate = 32_000
+  await $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'summary', toolUses: [] }] } as never)
+  await clock.advance(2_000)
+  expect(await shows(/^~20%/)).toBe(true)
+  expect(await shows(/^53%/)).toBe(false)
+})
+
+test('a grill asks one at a time, and away from Claude the crab asks each question', async ($, on) => {
+  engine(on, [])
+  const asked: string[] = []
+  on('skill.prompt', (_, e) => ({ text: e.text }))
+  on('tool.call', () => ({ result: 'dialog' }) as never)
+  on('process.run', (_, e) => {
+    const sent = e as unknown as { argv?: string[]; command?: string[]; stdin?: string; init?: { stdin?: string } }
+    const stdin = sent.stdin ?? sent.init?.stdin
+    if (stdin) asked.push(JSON.parse(stdin).question)
+    const stdout = /GetForegroundWindow/.test((sent.argv ?? []).join(' ')) ? 'chrome' : btoa('Yes please')
+    return { value: { exitCode: 0, stdout, stderr: '' } } as never
+  })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const skill = await $.skill.prompt({ skill: 'mattpocock-skills:grilling', text: 'Grill.', frontmatter: {}, source: 'plugin' } as never)
+  expect(skill.text).toMatch(/one question at a time/)
+
+  const questions = ['First?', 'Second?'].map(question => ({
+    question, header: 'h', multiSelect: false, options: [{ label: 'Yes', description: '' }, { label: 'No', description: '' }],
+  }))
+  const out = await $.tool.call({ tool: 'AskUserQuestion', questions } as never)
+  expect(asked).toEqual(['First?', 'Second?'])
+  expect(JSON.stringify(out.result)).toMatch(/"Second\?":"Yes please"/)
+})
+
+test('any question pops up only when you are away from Claude', async ($, on) => {
+  engine(on, [])
+  let front = 'claude'
+  let popups = 0
+  on('tool.call', () => ({ result: 'dialog' }) as never)
+  on('process.run', (_, e) => {
+    const cmd = (e as unknown as { argv: string[] }).argv.join(' ')
+    if (/grill\.ps1/.test(cmd)) popups++
+    const stdout = /GetForegroundWindow/.test(cmd) ? front : /grill\.ps1/.test(cmd) ? btoa('Yes') : ''
+    return { value: { exitCode: 0, stdout, stderr: '' } } as never
+  })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const questions = [{ question: 'Go?', header: 'h', multiSelect: false, options: [{ label: 'Yes', description: '' }, { label: 'No', description: '' }] }]
+  const ask = async () => JSON.stringify((await $.tool.call({ tool: 'AskUserQuestion', questions } as never)).result)
+
+  expect(await ask()).toBe('"dialog"')
+  expect(popups).toBe(0)
+  front = 'chrome'
+  expect(await ask()).toMatch(/"Go\?":"Yes"/)
+  expect(popups).toBe(1)
+})
+
+test('a reply that ends on a question is answered from the window and sent into the chat', async ($, on) => {
+  const clock = engine(on, [])
+  const sent: string[] = []
+  const shown: { question: string; draft: string; options: unknown[] }[] = []
+  on('turn.complete', () => ({ text: '' }) as never)
+  on('prompt.submit', (_, e) => (sent.push(e.text), { text: e.text }))
+  on('process.run', (_, e) => {
+    const { argv, init, stdin } = e as unknown as { argv: string[]; init?: { stdin?: string }; stdin?: string }
+    const cmd = argv.join(' ')
+    let stdout = /GetForegroundWindow/.test(cmd) ? 'chrome' : ''
+    if (/grill\.ps1/.test(cmd)) {
+      shown.push(JSON.parse(init?.stdin ?? stdin ?? ''))
+      // The first window runs out of time with words half typed; the second is answered.
+      stdout = shown.length === 1 ? `again:${btoa('ye')}` : btoa('Yes')
+    }
+    return { value: { exitCode: 0, stdout, stderr: '' } } as never
+  })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await $.turn.complete({ answer: 'I fixed the test.\n\nShould I push it?', durationMs: 1, isAborted: false } as never)
+  await clock.advance(100)
+  expect(shown.map(s => s.draft)).toEqual(['', 'ye'])
+  expect(shown[0]!.question).toContain('Should I push it?')
+  expect(shown[0]!.options).toHaveLength(2)
+  expect(sent).toEqual(['Yes'])
+})
+
+test('a broken question window still sends the crab out', async ($, on) => {
+  const clock = engine(on, [])
+  const ran: string[] = []
+  on('turn.complete', () => ({ text: '' }) as never)
+  on('process.run', (_, e) => {
+    const cmd = (e as unknown as { argv: string[] }).argv.join(' ')
+    if (/(grill|crawl)\.ps1/.test(cmd)) ran.push(/grill/.test(cmd) ? 'window' : 'crab')
+    const exitCode = /grill\.ps1/.test(cmd) ? 1 : 0
+    return { value: { exitCode, stdout: /GetForegroundWindow/.test(cmd) ? 'chrome' : '', stderr: '' } } as never
+  })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await $.turn.complete({ answer: 'Should I push it?', durationMs: 1, isAborted: false } as never)
+  await clock.advance(100)
+  expect(ran).toEqual(['window', 'crab'])
+})
